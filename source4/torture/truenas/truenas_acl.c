@@ -18,7 +18,9 @@
    These require a ZFS dataset with acltype=nfsv4 served with
    "vfs objects = ixnas zfs_core"; they self-skip unless the harness asserts
    that with --option=torture:acl_nfs4=yes (set only once the ZFS module is
-   confirmed to expose system.nfs4_acl_xdr).
+   confirmed to expose system.nfs4_acl_xdr). null_dacl, empty_dacl and
+   group_only also run with vfs_fruit in front of ixnas, as middleware
+   configures every share; aapl_empty_dacl needs vfs_fruit.
 
    Copyright (C) iXsystems 2026
 
@@ -41,6 +43,7 @@
 
 #include "libcli/smb2/smb2.h"
 #include "libcli/smb2/smb2_calls.h"
+#include "libcli/smb/smb2_create_ctx.h"
 #include "libcli/security/security.h"
 #include "librpc/gen_ndr/ndr_security.h"
 
@@ -110,18 +113,45 @@ NTSTATUS truenas_acl_get(struct smb2_tree *tree,
 	return status;
 }
 
-NTSTATUS truenas_acl_set(struct smb2_tree *tree,
-			 struct smb2_handle h,
-			 struct security_descriptor *sd)
+static NTSTATUS truenas_acl_set_secinfo(struct smb2_tree *tree,
+					struct smb2_handle h,
+					uint32_t secinfo,
+					struct security_descriptor *sd)
 {
 	union smb_setfileinfo s;
 
 	ZERO_STRUCT(s);
 	s.set_secdesc.level = RAW_SFILEINFO_SEC_DESC;
 	s.set_secdesc.in.file.handle = h;
-	s.set_secdesc.in.secinfo_flags = SECINFO_DACL;
+	s.set_secdesc.in.secinfo_flags = secinfo;
 	s.set_secdesc.in.sd = sd;
 	return smb2_setinfo_file(tree, &s);
+}
+
+NTSTATUS truenas_acl_set(struct smb2_tree *tree,
+			 struct smb2_handle h,
+			 struct security_descriptor *sd)
+{
+	return truenas_acl_set_secinfo(tree, h, SECINFO_DACL, sd);
+}
+
+/* A DACL that is present but has no ACEs: Windows' "deny everyone". */
+static struct security_descriptor *truenas_acl_empty_dacl_sd(
+	struct torture_context *tctx)
+{
+	struct security_descriptor *sd = security_descriptor_initialise(tctx);
+
+	if (sd == NULL) {
+		return NULL;
+	}
+	sd->dacl = talloc_zero(sd, struct security_acl);
+	if (sd->dacl == NULL) {
+		TALLOC_FREE(sd);
+		return NULL;
+	}
+	sd->dacl->revision = SECURITY_ACL_REVISION_NT4;
+	sd->type |= SEC_DESC_DACL_PRESENT;
+	return sd;
 }
 
 /*
@@ -305,6 +335,204 @@ static bool test_truenas_acl_null_dacl(struct torture_context *tctx,
 			    "NULL DACL did not round-trip as NULL");
 
 done:
+	smb2_util_close(tree, h);
+	smb2_util_unlink(tree, fname);
+	return ret;
+}
+
+/*
+ * A Windows empty DACL (DACL present, no ACEs = "deny everyone") must
+ * round-trip as an empty DACL. ixnas stores it as a single everyone@ entry
+ * without permissions. Mirrors middleware test_smb_null_empty_dacl.py.
+ */
+static bool test_truenas_acl_empty_dacl(struct torture_context *tctx,
+					struct smb2_tree *tree)
+{
+	NTSTATUS status;
+	bool ret = true;
+	struct smb2_handle h = {{0}};
+	struct security_descriptor *orig = NULL, *sd = NULL, *got = NULL;
+	const char *fname = "acl_empty_dacl";
+
+	if (!truenas_acl_enabled(tctx)) {
+		torture_skip(tctx, "requires an ixnas NFSv4-ACL share "
+				   "(--option=torture:acl_nfs4=yes)");
+	}
+
+	smb2_util_unlink(tree, fname);
+	status = truenas_acl_open(tree, tctx, fname, &h);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "create file");
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_DACL, &orig);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "get DACL");
+
+	sd = truenas_acl_empty_dacl_sd(tctx);
+	torture_assert_goto(tctx, sd != NULL, ret, done, "build empty DACL");
+
+	status = truenas_acl_set(tree, h, sd);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"set empty DACL");
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_DACL, &got);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"get empty DACL");
+	torture_assert_goto(tctx, got->dacl != NULL, ret, done,
+			    "empty DACL came back as a NULL DACL");
+	torture_assert_int_equal_goto(tctx, got->dacl->num_aces, 0, ret, done,
+				      "empty DACL was not applied");
+
+done:
+	if (orig != NULL) {
+		/* Let the unlink below in again. */
+		truenas_acl_set(tree, h, orig);
+	}
+	smb2_util_close(tree, h);
+	smb2_util_unlink(tree, fname);
+	return ret;
+}
+
+/*
+ * A Set-ACL without a DACL must be applied. Explorer's "change owner" and
+ * icacls /setowner send such requests (owner only); vfs_fruit used to report
+ * them as successful and drop them because it treated "no DACL" like an empty
+ * DACL. This sends the group-only form, which the file owner may use without
+ * any privilege to move the file to another group they belong to: the runner
+ * adds the connecting user to a second group and passes its SID.
+ */
+static bool test_truenas_acl_group_only(struct torture_context *tctx,
+					struct smb2_tree *tree)
+{
+	NTSTATUS status;
+	bool ret = true;
+	struct smb2_create cr;
+	struct smb2_handle h = {{0}};
+	struct security_descriptor *orig = NULL, *sd = NULL, *got = NULL;
+	struct dom_sid alt;
+	const char *alt_str = torture_setting_string(tctx, "acl_alt_group",
+						     NULL);
+	const char *fname = "acl_group_only";
+
+	if (!truenas_acl_enabled(tctx)) {
+		torture_skip(tctx, "requires an ixnas NFSv4-ACL share "
+				   "(--option=torture:acl_nfs4=yes)");
+	}
+	if (alt_str == NULL) {
+		torture_skip(tctx, "requires --option=torture:acl_alt_group="
+				   "<SID of another group of the user>");
+	}
+	torture_assert(tctx, dom_sid_parse(alt_str, &alt),
+		       "torture:acl_alt_group is not a SID");
+
+	/* The creator of a new file is granted WRITE_OWNER, which
+	 * SECINFO_GROUP needs. */
+	smb2_util_unlink(tree, fname);
+	ZERO_STRUCT(cr);
+	cr.in.desired_access = SEC_STD_READ_CONTROL | SEC_STD_WRITE_OWNER;
+	cr.in.file_attributes = FILE_ATTRIBUTE_NORMAL;
+	cr.in.create_disposition = NTCREATEX_DISP_CREATE;
+	cr.in.share_access = NTCREATEX_SHARE_ACCESS_MASK;
+	cr.in.fname = fname;
+	status = smb2_create(tree, tctx, &cr);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "create file");
+	h = cr.out.file.handle;
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_GROUP, &orig);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "get group");
+	torture_assert_goto(tctx, orig->group_sid != NULL, ret, done,
+			    "no group sid");
+	torture_assert_goto(tctx, !dom_sid_equal(orig->group_sid, &alt),
+			    ret, done,
+			    "torture:acl_alt_group is already the file's group");
+
+	sd = security_descriptor_initialise(tctx);
+	torture_assert_goto(tctx, sd != NULL, ret, done, "init sd");
+	sd->group_sid = dom_sid_dup(sd, &alt);
+	torture_assert_goto(tctx, sd->group_sid != NULL, ret, done, "talloc");
+
+	status = truenas_acl_set_secinfo(tree, h, SECINFO_GROUP, sd);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"set group only");
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_GROUP, &got);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"get group");
+	torture_assert_goto(tctx,
+			    got->group_sid != NULL &&
+			    dom_sid_equal(got->group_sid, &alt),
+			    ret, done,
+			    talloc_asprintf(tctx,
+					    "group-only Set-ACL was not applied: "
+					    "group is %s, expected %s",
+					    got->group_sid != NULL ?
+					    dom_sid_string(tctx, got->group_sid) :
+					    "(none)",
+					    alt_str));
+
+done:
+	smb2_util_close(tree, h);
+	smb2_util_unlink(tree, fname);
+	return ret;
+}
+
+/*
+ * macOS sends an ACL it has emptied as an empty DACL, but means "no extended
+ * ACL", not "deny everyone". vfs_fruit therefore ignores empty DACLs from
+ * clients that negotiated AAPL: the request succeeds and the DACL stays as
+ * it was. Skipped on shares without vfs_fruit.
+ */
+static bool test_truenas_acl_aapl_empty_dacl(struct torture_context *tctx,
+					     struct smb2_tree *tree)
+{
+	NTSTATUS status;
+	bool ret = true;
+	struct smb2_handle h = {{0}};
+	struct security_descriptor *before = NULL, *sd = NULL, *got = NULL;
+	uint64_t server_caps = 0;
+	const char *fname = "acl_aapl_empty_dacl";
+
+	if (!truenas_acl_enabled(tctx)) {
+		torture_skip(tctx, "requires an ixnas NFSv4-ACL share "
+				   "(--option=torture:acl_nfs4=yes)");
+	}
+
+	/* Each test has its own connection, so AAPL stays local to this one. */
+	ret = truenas_negotiate_aapl(tctx, tree, SMB2_CRTCTX_AAPL_UNIX_BASED,
+				     &server_caps);
+	torture_assert(tctx, ret, "AAPL server query");
+	if (server_caps == 0) {
+		torture_skip(tctx, "requires vfs_fruit (no AAPL reply)");
+	}
+
+	smb2_util_unlink(tree, fname);
+	status = truenas_acl_open(tree, tctx, fname, &h);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "create file");
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_DACL, &before);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "get DACL");
+	torture_assert_goto(tctx,
+			    before->dacl != NULL && before->dacl->num_aces > 0,
+			    ret, done, "new file has no ACEs to keep");
+
+	sd = truenas_acl_empty_dacl_sd(tctx);
+	torture_assert_goto(tctx, sd != NULL, ret, done, "build empty DACL");
+
+	status = truenas_acl_set(tree, h, sd);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"set empty DACL as a Mac");
+
+	status = truenas_acl_get(tree, tctx, h, SECINFO_DACL, &got);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done, "get DACL");
+	torture_assert_goto(tctx,
+			    got->dacl != NULL &&
+			    security_acl_equal(got->dacl, before->dacl),
+			    ret, done,
+			    "empty DACL from an AAPL client was applied");
+
+done:
+	if (before != NULL) {
+		/* Undo it if it was applied, so the unlink gets in. */
+		truenas_acl_set(tree, h, before);
+	}
 	smb2_util_close(tree, h);
 	smb2_util_unlink(tree, fname);
 	return ret;
@@ -785,6 +1013,12 @@ void torture_truenas_acl_suite(struct torture_suite *suite)
 				     test_truenas_acl_perm_bits);
 	torture_suite_add_1smb2_test(acl, "null_dacl",
 				     test_truenas_acl_null_dacl);
+	torture_suite_add_1smb2_test(acl, "empty_dacl",
+				     test_truenas_acl_empty_dacl);
+	torture_suite_add_1smb2_test(acl, "group_only",
+				     test_truenas_acl_group_only);
+	torture_suite_add_1smb2_test(acl, "aapl_empty_dacl",
+				     test_truenas_acl_aapl_empty_dacl);
 	torture_suite_add_1smb2_test(acl, "special_advertise",
 				     test_truenas_acl_special_advertise);
 	torture_suite_add_1smb2_test(acl, "fixture_scope",
