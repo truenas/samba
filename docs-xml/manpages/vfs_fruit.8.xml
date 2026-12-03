@@ -488,6 +488,10 @@
 	      <para>This problematic behaviour has been reported for latest
 	      macOS versions and this new option allows to work around
 	      it.</para>
+	      <para>The option only affects clients that negotiated the AAPL
+	      create context. For other clients the server applies a NULL
+	      DACL (grant everyone full access) and an empty DACL (deny
+	      everyone access) as requested.</para>
 	      <para>The default is <emphasis>yes</emphasis>.</para>
 
             </listitem>

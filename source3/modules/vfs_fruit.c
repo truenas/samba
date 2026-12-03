@@ -5001,9 +5001,12 @@ static NTSTATUS fruit_fset_nt_acl(vfs_handle_struct *handle,
 
 	DBG_DEBUG("%s\n", fsp_str_dbg(fsp));
 
-	if (config->ignore_zero_aces && (orig_num_aces == 0)) {
+	if (config->ignore_zero_aces &&
+	    global_fruit_config.nego_aapl &&
+	    (orig_num_aces == 0)) {
 		/*
-		 * Just ignore Set-ACL requests with zero ACEs.
+		 * Just ignore Set-ACL requests with zero ACEs from macOS
+		 * clients. Other clients set NULL and empty DACLs on purpose.
 		 */
 		return NT_STATUS_OK;
 	}
