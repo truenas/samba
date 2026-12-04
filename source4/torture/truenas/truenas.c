@@ -757,12 +757,12 @@ done:
  */
 /*
  * Send an AAPL server query offering client_caps. *server_caps stays 0 on
- * shares without vfs_fruit.
+ * shares without vfs_fruit. Also used by truenas_acl.c.
  */
-static bool truenas_negotiate_aapl(struct torture_context *tctx,
-				   struct smb2_tree *tree,
-				   uint64_t client_caps,
-				   uint64_t *server_caps)
+bool truenas_negotiate_aapl(struct torture_context *tctx,
+			    struct smb2_tree *tree,
+			    uint64_t client_caps,
+			    uint64_t *server_caps)
 {
 	struct smb2_create io;
 	struct smb2_create_blob *aapl = NULL;

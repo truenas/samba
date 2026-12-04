@@ -239,6 +239,8 @@ cat > /etc/smb4.conf <<CONF
     # truenas.streams.cap_and_offset test hits the module's cap deterministically
     # (matches --option=torture:streams_cap=32768).
     smbd max xattr size = 32768
+    # As middleware sets it. vfs_fruit reads it from [global] only.
+    fruit:nfs_aces = no
     # truenas.audit reads the debug backend's records from this file, unrotated.
     log level = 1 truenas_audit:1@/var/log/samba4/truenas_audit.log
     max log size = 0
@@ -327,6 +329,19 @@ cat > /etc/smb4.conf <<CONF
     path = /tank/acl
     read only = no
     vfs objects = truenas_streams_xattr ixnas zfs_core
+    ixnas:dosattrib_create_time = yes
+    nfs4:mode = simple
+    nfs4:acedup = merge
+
+[zaclfruit]
+    # [zacl] behind vfs_fruit, which middleware loads on every share: fruit
+    # must pass NULL/empty DACLs and DACL-less requests from other clients
+    # through, and ignore empty DACLs from clients that negotiated AAPL.
+    path = /tank/acl
+    read only = no
+    vfs objects = fruit truenas_streams_xattr ixnas zfs_core
+    fruit:metadata = stream
+    fruit:resource = stream
     ixnas:dosattrib_create_time = yes
     nfs4:mode = simple
     nfs4:acedup = merge
@@ -600,6 +615,10 @@ echo "=========================================="
 # smbtorture needs an authenticated user (the smbclient checks above used guest).
 useradd -M -s /usr/sbin/nologin smbtest 2>/dev/null || true
 printf 'testpass123\ntestpass123\n' | smbpasswd -a -s smbtest
+# A second group of smbtest: truenas.acl.group_only moves a file to it with a
+# group-only Set-ACL, which the file owner may do without privileges.
+groupadd smbtestalt 2>/dev/null || true
+usermod -aG smbtestalt smbtest
 # Grant SeDiskOperatorPrivilege: smbd/fake_file.c gates the $Extend\$Quota fake
 # file (and quota get/set) on SEC_PRIV_DISK_OPERATOR, so without it the upstream
 # quota tests fail with ACCESS_DENIED. net writes it to the local tdbsam; smbd
@@ -917,14 +936,27 @@ echo "=========================================="
 # and ixnas self-disables. Mapping only; kernel access-check edge cases (delete,
 # ABE) need the patched base kernel and are not asserted here.
 if python3 -c "import os; os.getxattr('/tank/acl', 'system.nfs4_acl_xdr')" 2>/dev/null; then
+  # Unix group SID of smbtest's second group, for truenas.acl.group_only.
+  ACL_ALT_GROUP="S-1-22-2-$(getent group smbtestalt | cut -d: -f3)"
   # truenas.acl.fixture_scope needs the fixture below.
   if tn_torture //127.0.0.1/zacl -U 'smbtest%testpass123' \
-       --option='torture:acl_nfs4=yes' truenas.acl.get_sd_nfs4 \
-       truenas.acl.perm_bits truenas.acl.null_dacl truenas.acl.special_advertise \
+       --option='torture:acl_nfs4=yes' --option="torture:acl_alt_group=$ACL_ALT_GROUP" \
+       truenas.acl.get_sd_nfs4 truenas.acl.perm_bits truenas.acl.null_dacl \
+       truenas.acl.empty_dacl truenas.acl.group_only truenas.acl.special_advertise \
        truenas.acl.create_ctx_open_everyone truenas.acl.owner_full_escalate; then
     echo "truenas.acl mapping suite PASSED"
   else
     echo "ERROR: truenas.acl mapping suite FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+  fi
+
+  # The same requests through vfs_fruit, plus an empty DACL from a Mac.
+  if tn_torture //127.0.0.1/zaclfruit -U 'smbtest%testpass123' \
+       --option='torture:acl_nfs4=yes' --option="torture:acl_alt_group=$ACL_ALT_GROUP" \
+       truenas.acl.null_dacl truenas.acl.empty_dacl truenas.acl.group_only \
+       truenas.acl.aapl_empty_dacl; then
+    echo "truenas.acl with vfs_fruit PASSED"
+  else
+    echo "ERROR: truenas.acl with vfs_fruit FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
   fi
 
   # ---- On-disk fixtures (truenas_pyos). ixnas reports WRITE_ACL/WRITE_OWNER as
