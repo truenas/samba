@@ -241,6 +241,9 @@ static uint32_t tn_fsp_flags(struct files_struct *fsp)
 	if (tn_is(fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE)) {
 		flags |= TRUENAS_DURABLE_LOCKS_UNSTABLE;
 	}
+	if (tn_is(fsp, TRUENAS_FSP_HA_SYNC_ALWAYS)) {
+		flags |= TRUENAS_DURABLE_SYNC_ALWAYS;
+	}
 	return flags;
 }
 

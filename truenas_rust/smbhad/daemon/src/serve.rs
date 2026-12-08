@@ -240,7 +240,7 @@ fn classify(
                 empty()
             }
         }
-        Copy::Replica { store, header } => {
+        Copy::Replica { store, header, .. } => {
             if header.tag != 0 && header.tag == file_epoch {
                 truenas_ros::log!(
                     log,
@@ -323,6 +323,12 @@ pub fn run(
             }
         }
     };
+    // smbd resets the other controller's connections even if the replica is
+    // not restorable, because its clients reconnect faster.
+    let peer_conns = match &copy {
+        Copy::Replica { conns, .. } => conns.clone(),
+        _ => Vec::new(),
+    };
     let (store, header, origin) =
         classify(copy, file_epoch, me.node, me.boot, log);
     let mut failures = 0u32;
@@ -399,15 +405,10 @@ pub fn run(
         instance: ids::random_u64(),
         random: crate::ids::random_fill,
     };
-    let core: Core = Rc::new(RefCell::new(Primary::new(
-        settings,
-        key,
-        store,
-        header,
-        origin,
-        epoch,
-        log.clone(),
-    )));
+    let core: Core = Rc::new(RefCell::new(
+        Primary::new(settings, key, store, header, origin, epoch, log.clone())
+            .with_peer_conns(peer_conns),
+    ));
 
     match serve(cfg, &core, link, interrupt, log) {
         Ok(()) => {}
@@ -917,6 +918,32 @@ fn local(
                 )
             }
         }
+        (Some(h), Request::Conns(conns)) if h.role == Client::Worker => {
+            // cleanupd already reported that the process exited.
+            if !locals.borrow().gone.contains(&id) {
+                c.report_conns(h.owner, conns, now);
+            }
+            Response::Reply(Vec::new())
+        }
+        (Some(_), Request::Conns(_)) => {
+            truenas_ros::log!(
+                log,
+                Level::Warning,
+                "only an smbd worker reports client connections; closing \
+                 the connection"
+            );
+            Response::Close
+        }
+        (Some(h), Request::PeerConns) => {
+            if h.role == Client::Parent {
+                reply(&Reply::PeerConns(c.peer_conns()))
+            } else {
+                refuse(
+                    truenas_ros::Errno::EACCES as i32,
+                    "only smbd's parent resets the connections",
+                )
+            }
+        }
     };
     dispatch(&mut c, pushes, jobs, interrupt);
     response
@@ -950,7 +977,11 @@ mod tests {
         }));
         let mut header = Header::empty(writer, boot);
         header.tag = tag;
-        Copy::Replica { store, header }
+        Copy::Replica {
+            store,
+            header,
+            conns: Vec::new(),
+        }
     }
 
     #[test]
@@ -960,7 +991,8 @@ mod tests {
             boot: BOOT,
         };
         let kept = || {
-            let Copy::Replica { store, header } = replica(9, PEER, BOOT) else {
+            let Copy::Replica { store, header, .. } = replica(9, PEER, BOOT)
+            else {
                 unreachable!()
             };
             (store, header, Origin::Replica)
@@ -1026,7 +1058,8 @@ mod tests {
     #[test]
     fn an_own_copy_stays_only_if_the_epoch_file_did_not_move() {
         let own = |epoch| {
-            let Copy::Replica { store, header } = replica(0, ME, BOOT) else {
+            let Copy::Replica { store, header, .. } = replica(0, ME, BOOT)
+            else {
                 unreachable!()
             };
             Copy::Own {

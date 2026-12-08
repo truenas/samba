@@ -80,6 +80,9 @@ struct tn_client {
 	/* the scavenger, see truenas_hastate_scavenger_start() */
 	bool scavenger;
 	uint64_t resent_instance;	/* 0: none */
+	/* the client whose connections the daemon gets, see tn_send_conns() */
+	struct smbXsrv_client *client;
+	uint64_t conns_instance;	/* 0: the daemon lacks them */
 };
 
 _PRIVATE_ extern struct tn_client tn_c;
@@ -119,6 +122,9 @@ _PRIVATE_ int tn_put_record(struct smbhad_batch *b,
 _PRIVATE_ int tn_put_marker(struct smbhad_batch *b,
 			    const struct tn_marker *m);
 
+/* hooks.c */
+_PRIVATE_ bool tn_durable_enabled(void);
+
 /* send.c */
 _PRIVATE_ void tn_unlink_pending(struct tn_pending *p);
 _PRIVATE_ void tn_unmark(struct files_struct *fsp);
@@ -133,5 +139,9 @@ _PRIVATE_ bool tn_submit(uint32_t sync,
 _PRIVATE_ NTSTATUS tn_promise(struct files_struct *fsp);
 _PRIVATE_ void tn_resubmit_all(void);
 _PRIVATE_ void tn_resend_disconnected(uint64_t instance);
+
+/* clients.c */
+_PRIVATE_ void tn_send_conns(void);
+_PRIVATE_ void tn_tickle_keep(struct smbhad_conn_list *list);
 
 #endif

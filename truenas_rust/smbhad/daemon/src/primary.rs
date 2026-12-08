@@ -16,11 +16,12 @@ use crate::proto::repl::{
     Batch, Challenge, ReplHello, ReplReply, ReplRequest, Snapshot,
 };
 use crate::proto::{
-    self, BootId, Node, Op, Owner, Protection, SYNCED_VERSION, VERSION,
+    self, BootId, CONNS_VERSION, Conn, Node, Op, Owner, Protection,
+    SYNCED_VERSION, VERSION,
 };
 use crate::store::{self, Header, Store};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use truenas_ros::log::{Level, Logger};
 use truenas_xdr::FixedOpaque;
@@ -159,6 +160,8 @@ struct Session<W> {
     outbox_bytes: usize,
     poll: Option<(W, Instant)>,
     deadline: Option<Instant>,
+    /// The generation of the connections that the standby has.
+    conns_gen: u64,
 }
 
 /// The copy, the protection state and the standby session of the primary.
@@ -191,6 +194,15 @@ pub struct Primary<W> {
     pending: Option<Session<W>>,
     waiters: VecDeque<(u64, W)>,
     effects: Vec<Effect>,
+    /// The SMB client connections of each smbd process from `report_conns`.
+    process_conns: HashMap<Owner, Vec<Conn>>,
+    /// The sorted connections of all processes without duplicates.
+    conns: Vec<Conn>,
+    /// Counts the changes of `conns`.
+    conns_gen: u64,
+    /// The SMB client connections of the other controller when this one took
+    /// over from it. `done` clears them.
+    peer_conns: Vec<Conn>,
 }
 
 impl<W> std::fmt::Debug for Primary<W> {
@@ -255,7 +267,20 @@ impl<W: Waiter> Primary<W> {
             pending: None,
             waiters: VecDeque::new(),
             effects: Vec::new(),
+            process_conns: HashMap::new(),
+            conns: Vec::new(),
+            // A new standby gets the list even if it is empty.
+            conns_gen: 1,
+            peer_conns: Vec::new(),
         }
+    }
+
+    /// Keeps the SMB client connections of the controller that this primary
+    /// took over from. `peer_conns` returns them.
+    #[must_use]
+    pub fn with_peer_conns(mut self, conns: Vec<Conn>) -> Primary<W> {
+        self.peer_conns = conns;
+        self
     }
 
     /// Returns the protection state.
@@ -345,17 +370,24 @@ impl<W: Waiter> Primary<W> {
         self.after_apply(now);
     }
 
-    /// Deletes the records of a process that exited, except the records of
-    /// the processes in `keep`.
+    /// Deletes the records and the connections of a process that exited,
+    /// except those of the processes in `keep`.
     pub fn forget_owner(&mut self, owner: Owner, keep: &[Owner], now: Instant) {
+        let before = self.process_conns.len();
+        self.process_conns
+            .retain(|o, _| !owner.matches(*o) || keep.contains(o));
+        let conns_changed = self.process_conns.len() != before;
         if let Some(next) = &mut self.next {
             next.forget_owner(owner, keep);
-            return;
+        } else {
+            for id in self.store.owned_by(owner, keep) {
+                self.apply(Op::Del(id));
+            }
+            self.after_apply(now);
         }
-        for id in self.store.owned_by(owner, keep) {
-            self.apply(Op::Del(id));
+        if conns_changed {
+            self.update_conns(now);
         }
-        self.after_apply(now);
     }
 
     /// Returns a page of the copy for the smbd parent process on the local
@@ -398,6 +430,11 @@ impl<W: Waiter> Primary<W> {
             self.store = next;
         }
         self.rehydrator = None;
+        self.peer_conns.clear();
+        // The processes of the earlier smbd are gone.
+        self.process_conns.clear();
+        self.conns.clear();
+        self.conns_gen += 1;
         self.header.generation += 1;
         self.header.tag = 0;
         self.header.writer_node = self.s.node;
@@ -629,6 +666,7 @@ impl<W: Waiter> Primary<W> {
             outbox_bytes: 0,
             poll: None,
             deadline: Some(now + self.s.link_timeout),
+            conns_gen: 0,
         });
     }
 
@@ -926,6 +964,57 @@ impl<W: Waiter> Primary<W> {
             self.release_acked(acked);
         }
         self.send_batch(now);
+        self.send_conns(now);
+    }
+
+    /// Replaces the SMB client connections of the smbd process `owner`.
+    pub fn report_conns(
+        &mut self,
+        owner: Owner,
+        conns: Vec<Conn>,
+        now: Instant,
+    ) {
+        self.process_conns.insert(owner, conns);
+        self.update_conns(now);
+    }
+
+    /// The standby gets the connections of all processes at its next poll if
+    /// they changed.
+    fn update_conns(&mut self, now: Instant) {
+        let mut conns: Vec<Conn> =
+            self.process_conns.values().flatten().copied().collect();
+        conns.sort_unstable();
+        conns.dedup();
+        if conns == self.conns {
+            return;
+        }
+        self.conns = conns;
+        self.conns_gen += 1;
+        self.send_conns(now);
+    }
+
+    /// Returns the SMB client connections from `with_peer_conns`.
+    pub fn peer_conns(&self) -> Vec<Conn> {
+        self.peer_conns.clone()
+    }
+
+    /// Answers a held poll with the connections if the standby lacks them.
+    /// Operations go first.
+    fn send_conns(&mut self, now: Instant) {
+        let link_timeout = self.s.link_timeout;
+        let generation = self.conns_gen;
+        let Some(s) = &mut self.session else { return };
+        if !matches!(s.stage, Stage::Stream)
+            || s.version < CONNS_VERSION
+            || s.conns_gen == generation
+            || !s.outbox.is_empty()
+        {
+            return;
+        }
+        let Some((w, _)) = s.poll.take() else { return };
+        s.conns_gen = generation;
+        s.deadline = Some(now + link_timeout);
+        send(w, &ReplReply::Conns(self.conns.clone()));
     }
 
     /// Runs the timers: the retry of a failed fence, the check of the epoch
@@ -1388,10 +1477,12 @@ mod tests {
         }
 
         /// Delivers replies to the standby until the primary holds the next
-        /// request. Returns the number of replies delivered.
+        /// request. Returns the number of replies delivered. A primary that
+        /// never holds a request fails the test.
         fn pump(&mut self) -> Result<usize, String> {
             let mut n = 0;
             loop {
+                assert!(n < 100_000, "the primary replies to every request");
                 let Some(slot) = self.pending.clone() else {
                     return Ok(n);
                 };
@@ -1687,6 +1778,153 @@ mod tests {
         pair.effects();
         pair.pump().unwrap();
         assert_eq!(pair.sb.records(), 1);
+    }
+
+    fn conn(port: u32) -> Conn {
+        Conn {
+            local: FixedOpaque([1; 16]),
+            local_port: 445,
+            remote: FixedOpaque([2; 16]),
+            remote_port: port,
+        }
+    }
+
+    fn process(pid: u32, unique_id: u64) -> Owner {
+        Owner { pid, unique_id }
+    }
+
+    #[test]
+    fn the_standby_gets_the_connections_of_all_processes() {
+        let mut pair = protected_pair(&[]);
+        pair.p
+            .report_conns(process(10, 1), vec![conn(1), conn(2)], pair.now);
+        pair.p
+            .report_conns(process(11, 1), vec![conn(2), conn(3)], pair.now);
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), [conn(1), conn(2), conn(3)]);
+        pair.p.report_conns(process(11, 1), Vec::new(), pair.now);
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), [conn(1), conn(2)]);
+    }
+
+    #[test]
+    fn a_new_smbd_starts_without_the_connections_of_the_old_one() {
+        let mut pair = protected_pair(&[]);
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        pair.pump().unwrap();
+        // The parent of the new smbd ends its restore.
+        pair.p.done();
+        pair.connect();
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), Vec::new());
+    }
+
+    #[test]
+    fn a_new_primary_replaces_the_connections_that_the_standby_kept() {
+        let mut pair = protected_pair(&[]);
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        pair.pump().unwrap();
+        pair.restart(true);
+        pair.connect();
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), Vec::new());
+    }
+
+    #[test]
+    fn a_process_that_exited_takes_its_connections_along() {
+        let mut pair = protected_pair(&[]);
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        pair.p.report_conns(process(11, 1), vec![conn(2)], pair.now);
+        // The kernel gave pid 11 to a new process.
+        pair.p.report_conns(process(11, 2), vec![conn(3)], pair.now);
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), [conn(1), conn(2), conn(3)]);
+        // A rehydration does not hold the connections back.
+        let _ = pair.p.rehydrate(0, 1 << 20, 1);
+        pair.p
+            .forget_owner(process(11, 0), &[process(11, 2)], pair.now);
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.take_conns(), [conn(1), conn(3)]);
+    }
+
+    #[test]
+    fn a_standby_gets_the_connections_when_they_change() {
+        let held = |pair: &Pair| {
+            pair.pending.as_ref().is_some_and(|s| s.borrow().is_none())
+        };
+        let mut pair = protected_pair(&[rec(1, 10, b"a")]);
+        pair.p
+            .report_conns(process(10, 1), vec![conn(2), conn(1)], pair.now);
+        deliver_one(&mut pair);
+        assert!(held(&pair), "one reply for one change");
+        assert_eq!(pair.sb.take_conns(), [conn(1), conn(2)], "sorted");
+        pair.p.report_conns(
+            process(10, 1),
+            vec![conn(1), conn(2), conn(2)],
+            pair.now,
+        );
+        assert!(held(&pair), "the same connections leave the poll held");
+        pair.p.report_conns(process(10, 1), vec![conn(3)], pair.now);
+        deliver_one(&mut pair);
+        assert!(held(&pair));
+        assert_eq!(pair.sb.take_conns(), [conn(3)]);
+        assert_eq!(pair.p.state(), State::Protected);
+    }
+
+    #[test]
+    fn a_standby_that_connects_later_gets_the_connections_after_its_snapshot() {
+        let mut pair = Pair::new(&[rec(1, 10, b"a")], b"secret");
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        pair.connect();
+        pair.pump().unwrap();
+        assert_eq!(pair.p.state(), State::Protected);
+        assert_eq!(pair.sb.take_conns(), [conn(1)]);
+    }
+
+    #[test]
+    fn operations_go_before_the_connections() {
+        let mut pair = protected_pair(&[]);
+        pair.submit(vec![Op::Put(rec(2, 10, b"b"))], SyncLevel::None);
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        {
+            let slot = pair.pending.clone().unwrap();
+            let first = slot.borrow();
+            let Some(Outcome::Reply(bytes)) = first.as_ref() else {
+                panic!("no reply");
+            };
+            assert!(matches!(decode::<ReplReply>(bytes), ReplReply::Batch(_)));
+        }
+        pair.pump().unwrap();
+        assert_eq!(pair.sb.records(), 1);
+        assert_eq!(pair.sb.take_conns(), [conn(1)]);
+    }
+
+    #[test]
+    fn a_version_2_standby_gets_no_connections() {
+        let mut pair = protected_pair(&[]);
+        if let Some(s) = pair.p.session.as_mut() {
+            s.version = SYNCED_VERSION;
+        }
+        pair.p.report_conns(process(10, 1), vec![conn(1)], pair.now);
+        assert_eq!(pair.pump().unwrap(), 0);
+        assert_eq!(pair.sb.take_conns(), Vec::new());
+    }
+
+    #[test]
+    fn the_parent_gets_the_other_controllers_connections_until_done() {
+        let mut p: Primary<TestWaiter> = Primary::new(
+            settings(),
+            None,
+            Store::default(),
+            Header::empty(PNODE, PB),
+            Origin::Replica,
+            2,
+            Logger::silent(),
+        )
+        .with_peer_conns(vec![conn(1)]);
+        assert_eq!(p.peer_conns(), [conn(1)]);
+        p.done();
+        assert_eq!(p.peer_conns(), Vec::new(), "a restart resets nobody");
     }
 
     #[test]

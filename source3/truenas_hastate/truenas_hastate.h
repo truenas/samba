@@ -11,6 +11,8 @@
 
 struct files_struct;
 struct messaging_context;
+struct tevent_context;
+struct smbXsrv_client;
 
 /* smbd children, see the call sites */
 NTSTATUS truenas_hastate_open(struct files_struct *fsp,
@@ -63,5 +65,14 @@ bool truenas_zfs_durable_cookie_pull(TALLOC_CTX *mem_ctx,
 
 /* smbd parent, before it accepts connections */
 void truenas_hastate_restore(struct messaging_context *msg_ctx);
+
+/*
+ * The smbd parent calls it once it listens after the restore. After a
+ * failover, it resets the client connections of the other controller.
+ */
+void truenas_hastate_reset_clients(struct tevent_context *ev);
+
+/* An smbd worker calls it after it added or dropped a client connection. */
+void truenas_hastate_client_conns(struct smbXsrv_client *client);
 
 #endif /* _TRUENAS_HASTATE_H_ */

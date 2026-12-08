@@ -5,12 +5,12 @@
 //!
 //! smbd sends a `Request`. The daemon replies with a `Reply`. A connection
 //! has at most one request that waits for a reply. The daemon does not reply
-//! to a `Submit` with `SyncLevel::None` or to a `ForgetOwner`.
+//! to a `Submit` with `SyncLevel::None`, to a `ForgetOwner` or to `Conns`.
 //!
 //! `truenas_smbhad mark-synced` connects as `Client::Control` and sends
 //! `MarkSynced`.
 
-use super::{BootId, Node, Op, Owner, Protection, Record, SyncLevel};
+use super::{BootId, Conn, Node, Op, Owner, Protection, Record, SyncLevel};
 use serde::{Deserialize, Serialize};
 use truenas_xdr::{XdrEnum, XdrUnion};
 
@@ -83,6 +83,14 @@ pub enum Request {
     /// other protection: the standby does not have it, and the failover
     /// drops the handles with unflushed changes.
     MarkSynced = 6,
+    /// A worker sends all SMB client connections of its process in place of
+    /// the ones that it sent before. The daemon does not reply. It forgets
+    /// them when cleanupd reports that the process exited.
+    Conns(Vec<Conn>) = 7,
+    /// Only the parent sends it. The reply `PeerConns` has the SMB client
+    /// connections of the other controller when this one took over from it.
+    /// It is empty otherwise. The daemon forgets them at `Done`.
+    PeerConns = 8,
 }
 
 /// The reply to `Hello`.
@@ -169,6 +177,8 @@ pub enum Reply {
     RehydratePage(RehydratePage) = 4,
     /// The reply to `Done`. The value is the new generation.
     DoneOk(u64) = 5,
+    /// The reply to `Request::PeerConns`.
+    PeerConns(Vec<Conn>) = 6,
     /// See `Failure`.
     Error(Failure) = 99,
 }
@@ -200,7 +210,7 @@ mod tests {
         #[rustfmt::skip]
         let want: &[u8] = &[
             0, 0, 0, 1,                                     // hello
-            0, 0, 0, 2,                                     // version
+            0, 0, 0, 3,                                     // version
             0, 0, 0, 1,                                     // worker
             0, 0, 0x10, 0x92,                               // pid 4242
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // unique_id
@@ -218,6 +228,15 @@ mod tests {
     fn mark_synced_is_a_bare_discriminant() {
         assert_eq!(to_bytes(&Request::MarkSynced).unwrap(), [0, 0, 0, 6]);
         assert_eq!(to_bytes(&Client::Control).unwrap(), [0, 0, 0, 5]);
+    }
+
+    #[test]
+    fn conns_are_a_counted_array_and_peer_conns_a_bare_discriminant() {
+        let bytes = to_bytes(&Request::Conns(Vec::new())).unwrap();
+        assert_eq!(bytes, [0, 0, 0, 7, 0, 0, 0, 0]);
+        assert_eq!(to_bytes(&Request::PeerConns).unwrap(), [0, 0, 0, 8]);
+        let bytes = to_bytes(&Reply::PeerConns(Vec::new())).unwrap();
+        assert_eq!(bytes, [0, 0, 0, 6, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -239,6 +258,13 @@ mod tests {
                 max_bytes: 1 << 20,
             }),
             Request::MarkSynced,
+            Request::Conns(vec![crate::Conn {
+                local: [1; 16].into(),
+                local_port: 445,
+                remote: [2; 16].into(),
+                remote_port: 50000,
+            }]),
+            Request::PeerConns,
         ];
         for r in requests {
             assert_eq!(
@@ -270,6 +296,12 @@ mod tests {
                 records: vec![crate::tests::record(3, 0, b"body")],
             }),
             Reply::DoneOk(2),
+            Reply::PeerConns(vec![crate::Conn {
+                local: [1; 16].into(),
+                local_port: 445,
+                remote: [2; 16].into(),
+                remote_port: 50000,
+            }]),
             Reply::Error(Failure {
                 code: 13,
                 message: "only the parent rehydrates".to_owned(),

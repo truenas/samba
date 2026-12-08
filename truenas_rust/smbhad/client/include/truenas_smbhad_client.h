@@ -34,6 +34,11 @@
 #define TRUENAS_ZFS_DURABLE_NO_SYNC 4
 
 /**
+ * The dataset of the file has sync=always.
+ */
+#define TRUENAS_ZFS_DURABLE_SYNC_ALWAYS 8
+
+/**
  * The kinds of smbd process: `role` of `smbhad_connect()`.
  */
 #define TN_WORKER 1
@@ -130,6 +135,14 @@
  * all records of the file.
  */
 #define TRUENAS_DURABLE_DELETE_PENDING 16
+
+/**
+ * The dataset of the file has sync=always, where each change that the
+ * client saw succeed is on disk. The restore keeps the record without a
+ * synced mark even if it is dirty. A reader that does not know the flag
+ * treats a dirty record as unflushed.
+ */
+#define TRUENAS_DURABLE_SYNC_ALWAYS 65536
 
 /**
  * The operations of one or more submits.
@@ -389,6 +402,42 @@ struct smbhad_page {
 };
 
 /**
+ * An SMB client connection. An IPv4 address is in its IPv4-mapped form.
+ */
+struct smbhad_tcp_conn {
+        /**
+         * The address of the controller
+         */
+        uint8_t local[16];
+        /**
+         * The port of the controller
+         */
+        uint16_t local_port;
+        /**
+         * The address of the client
+         */
+        uint8_t remote[16];
+        /**
+         * The port of the client
+         */
+        uint16_t remote_port;
+};
+
+/**
+ * The SMB client connections of the other controller.
+ */
+struct smbhad_conn_list {
+        /**
+         * The number of connections
+         */
+        size_t num_conns;
+        /**
+         * The connections
+         */
+        const struct smbhad_tcp_conn *conns;
+};
+
+/**
  * The durable cookie of `vfs_zfs_core`. The share and the inner cookie are
  * not NUL-terminated.
  */
@@ -579,6 +628,39 @@ void smbhad_page_free(struct smbhad_page *p);
  * `c` is a connection of `smbhad_connect()`.
  */
 int smbhad_done(struct smbhad_conn *c);
+
+/**
+ * Sends all SMB client connections of this process, in place of the ones
+ * that it sent before. The daemon replicates the connections of all
+ * processes to the standby. It forgets the connections of a process when
+ * cleanupd reports that the process exited. The daemon does not reply.
+ *
+ * # Safety
+ *
+ * `c` is a connection. `conns` points to `num` connections, or `num` is 0.
+ */
+int smbhad_set_conns(struct smbhad_conn *c, const struct smbhad_tcp_conn *conns, size_t num);
+
+/**
+ * Reads the SMB client connections of the other controller when this one
+ * took over from it. The daemon forgets them at `smbhad_done()`. Free the
+ * list with `smbhad_conn_list_free()`.
+ *
+ * # Safety
+ *
+ * `c` is a connection. `out` is valid for a write.
+ */
+int smbhad_peer_conns(struct smbhad_conn *c, struct smbhad_conn_list **out);
+
+/**
+ * Frees a list of `smbhad_peer_conns()`.
+ *
+ * # Safety
+ *
+ * `p` is NULL or a list of `smbhad_peer_conns()` that the caller does not
+ * use after the call.
+ */
+void smbhad_conn_list_free(struct smbhad_conn_list *p);
 
 /**
  * Decodes a record. NULL if `buf` is not a record that this version can

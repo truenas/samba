@@ -86,6 +86,8 @@ struct tn_restore_ctx {
 	bool synced;
 	time_t now;
 	unsigned int counts[TN_NUM_RESULTS];
+	/* Counts the restored dirty records that only sync=always kept. */
+	unsigned int kept_sync_always;
 };
 
 /*
@@ -272,6 +274,10 @@ static enum tn_restore_result tn_restore_open(
 	if (rec->flags & TRUENAS_DURABLE_DIRTY) {
 		/* The reconnect marks the handle as dirty again. */
 		zc.flags |= TRUENAS_ZFS_DURABLE_DIRTY;
+	}
+	if (rec->flags & TRUENAS_DURABLE_SYNC_ALWAYS) {
+		/* The scavenger's resend keeps it until the reconnect. */
+		zc.flags |= TRUENAS_ZFS_DURABLE_SYNC_ALWAYS;
 	}
 	zc.change_cookie = st->st_ex_change_cookie;
 	share_name = lp_servicename(mem_ctx,
@@ -555,9 +561,9 @@ static bool tn_same_lease(const struct tn_entry *a, const struct tn_entry *b)
  * - A lease gets the states of its records with the highest epoch.
  * - After a reboot or a failover, the file can lack a change that a client
  *   cached. Drop the records of the client of a dirty record, unless the
- *   writer synced its pools before a planned failover. tn_restore_open()
- *   then skips the cookie check of a dirty record and marks its handle
- *   dirty again.
+ *   writer synced its pools before a planned failover or the dataset of
+ *   the record has sync=always. tn_restore_open() then skips the cookie
+ *   check of a dirty record and marks its handle dirty again.
  * - Write caching excludes other leases and oplocks. Drop all records if
  *   one has write caching and other leases or oplocks remain.
  * - A disconnect keeps the byte range locks of one handle only. Drop the
@@ -610,7 +616,8 @@ static void tn_check_file(struct tn_restore_ctx *ctx,
 	}
 
 	for (i = 0; i < n; i++) {
-		if (ctx->synced || !(e[i].flags & TRUENAS_DURABLE_DIRTY)) {
+		if (ctx->synced || !(e[i].flags & TRUENAS_DURABLE_DIRTY) ||
+		    (e[i].flags & TRUENAS_DURABLE_SYNC_ALWAYS)) {
 			continue;
 		}
 		for (j = 0; j < n; j++) {
@@ -729,6 +736,10 @@ static void tn_restore_entry(struct tn_restore_ctx *ctx,
 
 	if (res == TN_RESTORED) {
 		(void)smbhad_batch_put(base, share, 0, 0, r);
+		if (!ctx->synced && (e->flags & TRUENAS_DURABLE_DIRTY) &&
+		    (e->flags & TRUENAS_DURABLE_SYNC_ALWAYS)) {
+			ctx->kept_sync_always += 1;
+		}
 	}
 	ctx->counts[res] += 1;
 	smbhad_record_free(r);
@@ -981,6 +992,25 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 	}
 
 	/*
+	 * The daemon forgets the other controller's connections at the end of
+	 * the rehydration. truenas_hastate_reset_clients() resets them. A
+	 * failure keeps the connection so that the rehydration still ends.
+	 */
+	if (tn_c.conn != NULL) {
+		struct smbhad_conn_list *conns = NULL;
+		int ret = smbhad_peer_conns(tn_c.conn, &conns);
+
+		if (ret == 0) {
+			tn_tickle_keep(conns);
+		} else {
+			DBG_WARNING("reading the client connections failed: "
+				    "%s: %s\n",
+				    strerror(ret),
+				    smbhad_last_error());
+		}
+	}
+
+	/*
 	 * Also after an error. The daemon then replaces the copy with the
 	 * records that it received.
 	 */
@@ -998,12 +1028,14 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 			    "copy is cleared\n",
 			    tn_case_str(ctx.how));
 	} else {
-		DBG_WARNING("durable handles after %s: restored %u, dropped %u "
+		DBG_WARNING("durable handles after %s: restored %u "
+		    "(unflushed on sync=always %u), dropped %u "
 		    "(unflushed %u, locks %u, caching conflict %u, "
 		    "expired %u, changed %u, failed %u, delete on close %u) "
 		    "in %" PRIi64 " ms\n",
 		    tn_case_str(ctx.how),
 		    ctx.counts[TN_RESTORED],
+		    ctx.kept_sync_always,
 		    dropped,
 		    ctx.counts[TN_DROP_DIRTY],
 		    ctx.counts[TN_DROP_LOCKS],

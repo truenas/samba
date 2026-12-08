@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::daemon::Interrupt;
 use crate::proto::encode;
 use crate::proto::repl::{ReplHello, ReplReply, ReplRequest};
-use crate::proto::{BootId, MAX_FRAME, MIN_VERSION, Node, Op, VERSION};
+use crate::proto::{BootId, Conn, MAX_FRAME, MIN_VERSION, Node, Op, VERSION};
 use crate::role;
 use crate::store::{Header, Store};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -58,6 +58,9 @@ pub struct Standby {
     stage: Stage,
     /// When the synced mark of `header` arrived.
     marked_at: Option<Instant>,
+    /// The SMB client connections of the primary from its last
+    /// `ReplReply::Conns`.
+    conns: Vec<Conn>,
     log: Logger,
 }
 
@@ -83,8 +86,17 @@ impl Standby {
             applied: 0,
             stage: Stage::Idle,
             marked_at: None,
+            conns: Vec::new(),
             log,
         }
+    }
+
+    /// Starts with the primary's connections that an earlier standby
+    /// received. The next `ReplReply::Conns` replaces them.
+    #[must_use]
+    pub fn with_conns(mut self, conns: Vec<Conn>) -> Standby {
+        self.conns = conns;
+        self
     }
 
     /// Returns the first request of a new connection. Every connection
@@ -265,10 +277,29 @@ impl Standby {
                     self.applied
                 }))
             }
+            (
+                Stage::Stream {
+                    in_snapshot: false,
+                    snap_seq,
+                },
+                ReplReply::Conns(conns),
+            ) => {
+                self.conns = conns;
+                self.stage = Stage::Stream {
+                    in_snapshot: false,
+                    snap_seq,
+                };
+                Ok(ReplRequest::Poll(self.applied))
+            }
             (stage, reply) => {
                 Err(format!("unexpected {} in {stage:?}", reply_name(&reply)))
             }
         }
+    }
+
+    /// Returns the primary's connections and leaves none.
+    pub fn take_conns(&mut self) -> Vec<Conn> {
+        std::mem::take(&mut self.conns)
     }
 
     /// Applies an operation of a batch. A mark makes the replica synced.
@@ -336,15 +367,23 @@ fn reply_name(r: &ReplReply) -> &'static str {
         ReplReply::Snapshot(_) => "snapshot",
         ReplReply::Batch(_) => "batch",
         ReplReply::Heartbeat(_) => "heartbeat",
+        ReplReply::Conns(_) => "conns",
     }
 }
 
-/// Runs the standby role until `interrupt` is raised. Returns the replica.
+fn finish(mut standby: Standby) -> (Store, Header, Vec<Conn>) {
+    let conns = standby.take_conns();
+    let (store, header) = standby.into_copy();
+    (store, header, conns)
+}
+
+/// Runs the standby role until `interrupt` is raised. Returns the replica
+/// and the primary's connections.
 pub fn run(
     cfg: &Config,
     standby: Standby,
     interrupt: &Interrupt,
-) -> (Store, Header) {
+) -> (Store, Header, Vec<Conn>) {
     let mut standby = standby;
     crate::notify::ready(&standby.log);
     let (local, peer) = match role::addresses(cfg) {
@@ -356,7 +395,7 @@ pub fn run(
                 "standby without a link: {e}"
             );
             while !interrupt.wait(Duration::from_secs(3600)) {}
-            return standby.into_copy();
+            return finish(standby);
         }
     };
     let target = ServerAddr::Tcp(SocketAddrV4::new(peer, cfg.port));
@@ -386,7 +425,7 @@ pub fn run(
         }
         backoff = (backoff * 2).min(Duration::from_secs(1));
     }
-    standby.into_copy()
+    finish(standby)
 }
 
 fn send(
@@ -756,6 +795,39 @@ mod tests {
         assert!(sb.synced(), "the primary can still be resetting");
         let (store, header) = sb.into_copy();
         assert_eq!((store.len(), header.tag, header.synced), (1, 9, true));
+    }
+
+    fn conn(port: u32) -> Conn {
+        Conn {
+            local: FixedOpaque([1; 16]),
+            local_port: 445,
+            remote: FixedOpaque([2; 16]),
+            remote_port: port,
+        }
+    }
+
+    #[test]
+    fn connections_keep_the_mark_and_the_sequence() {
+        let t0 = Instant::now();
+        let mut sb = marked(t0);
+        assert_eq!(
+            sb.on_reply_at(ReplReply::Conns(vec![conn(1)]), t0).unwrap(),
+            ReplRequest::Poll(6)
+        );
+        assert!(sb.synced(), "connections are not a change to the copy");
+        assert_eq!(
+            sb.on_reply_at(ReplReply::Conns(vec![conn(2)]), t0).unwrap(),
+            ReplRequest::Poll(6)
+        );
+        assert_eq!(sb.take_conns(), [conn(2)], "the last ones replace them");
+    }
+
+    #[test]
+    fn connections_during_a_snapshot_break_the_protocol() {
+        let mut sb = standby_with(&[]);
+        welcomed(&mut sb);
+        sb.on_reply(snap(true, false, 5, &[1])).unwrap();
+        assert!(sb.on_reply(ReplReply::Conns(vec![conn(1)])).is_err());
     }
 
     #[test]

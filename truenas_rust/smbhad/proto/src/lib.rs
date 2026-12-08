@@ -18,10 +18,15 @@ use truenas_xdr::{FixedOpaque, VarOpaque, XdrEnum, XdrUnion};
 /// Version of both protocols. Each side sends it in its first message.
 /// Version 2 adds `Op::Synced`, `local::Client::Control`,
 /// `local::Request::MarkSynced` and `local::RehydratePage::synced`.
-pub const VERSION: u32 = 2;
+/// Version 3 adds `Conn`, the replication of the primary's connections,
+/// `local::Request::Conns` and `local::Request::PeerConns`.
+pub const VERSION: u32 = 3;
 
 /// The first replication version with `Op::Synced`.
 pub const SYNCED_VERSION: u32 = 2;
+
+/// The first replication version that carries the primary's connections.
+pub const CONNS_VERSION: u32 = 3;
 
 /// The oldest replication version that a daemon accepts. The primary uses
 /// the lower version of the two daemons, so the controllers of an HA pair
@@ -107,6 +112,22 @@ pub struct Record {
     pub flags: u32,
     /// smbd's XDR record of the handle, opaque to the daemon.
     pub body: VarOpaque,
+}
+
+/// An established TCP connection from a client to the SMB port of a
+/// controller. An IPv4 address is in its IPv4-mapped form.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct Conn {
+    /// The address of the controller.
+    pub local: FixedOpaque<16>,
+    /// The port of the controller.
+    pub local_port: u32,
+    /// The address of the client.
+    pub remote: FixedOpaque<16>,
+    /// The port of the client.
+    pub remote_port: u32,
 }
 
 /// An operation that changes the copy.
@@ -230,6 +251,26 @@ pub(crate) mod tests {
         assert_eq!("B".parse::<Node>(), Ok(Node::B));
         assert!("MANUAL".parse::<Node>().is_err());
         assert!("a".parse::<Node>().is_err());
+    }
+
+    #[test]
+    fn a_conn_is_two_mapped_addresses_and_their_ports() {
+        let mut v4 = [0; 16];
+        v4[10..12].copy_from_slice(&[0xff, 0xff]);
+        v4[12..].copy_from_slice(&[10, 220, 85, 204]);
+        let conn = Conn {
+            local: FixedOpaque(v4),
+            local_port: 445,
+            remote: FixedOpaque([0x20; 16]),
+            remote_port: 0xf178,
+        };
+        let bytes = to_bytes(&conn).unwrap();
+        let mut want = v4.to_vec();
+        want.extend_from_slice(&[0, 0, 0x01, 0xbd]);
+        want.extend_from_slice(&[0x20; 16]);
+        want.extend_from_slice(&[0, 0, 0xf1, 0x78]);
+        assert_eq!(bytes, want);
+        assert_eq!(from_bytes::<Conn>(&bytes).unwrap(), conn);
     }
 
     #[test]

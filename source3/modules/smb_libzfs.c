@@ -1105,6 +1105,7 @@ zhandle_get_props(zfs_handle_t *zfsp,
 		return -1;
 	}
 	props->sync_disabled = (strcmp(buf, "disabled") == 0);
+	props->sync_always = (strcmp(buf, "always") == 0);
 	props->objsetid = zfs_prop_get_int(zfsp, ZFS_PROP_OBJSETID);
 	return 0;
 }

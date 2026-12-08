@@ -40,6 +40,12 @@
  * This applies only to a handle whose record smbd sent before. If the wait
  * fails, smbd fences the standby's copy through the epoch file.
  *
+ * On a dataset with sync=always, ZFS commits each change before it
+ * returns. A dirty handle there survives even a power loss of this
+ * controller, because tn_check_file() keeps its record. For such a handle,
+ * the grant, a rename and the end of delete on close also wait for the
+ * standby.
+ *
  * A disconnect closes a handle with byte range locks and without write
  * caching. smbd deletes the record of such a handle. When a handle without
  * write caching gets a lock, the delete waits for the standby.
@@ -81,7 +87,7 @@
 #include "messages.h"
 #include "truenas_hastate/private.h"
 
-static bool tn_durable_enabled(void)
+bool tn_durable_enabled(void)
 {
 	return lp_truenas_stateful_failover() && !lp_clustering();
 }
@@ -153,6 +159,10 @@ NTSTATUS truenas_hastate_open(struct files_struct *fsp,
 	tn_set(fsp,
 	       TRUENAS_FSP_HA_NO_SYNC,
 	       (zc.flags & TRUENAS_ZFS_DURABLE_NO_SYNC) != 0);
+	/* With sync=always, each change that returned survives a power loss. */
+	tn_set(fsp,
+	       TRUENAS_FSP_HA_SYNC_ALWAYS,
+	       (zc.flags & TRUENAS_ZFS_DURABLE_SYNC_ALWAYS) != 0);
 	tn_baseline(fsp);
 	tn_set(fsp, TRUENAS_FSP_HA_RECORDED, true);
 	if (!tn_is(fsp, TRUENAS_FSP_HA_DIRTY)) {
@@ -164,6 +174,20 @@ NTSTATUS truenas_hastate_open(struct files_struct *fsp,
 	/* The daemon has the record of a reconnected handle. */
 	tn_set(fsp, TRUENAS_FSP_HA_SENT, reconnect);
 	tn_mark(fsp);
+	if (!reconnect && tn_is(fsp, TRUENAS_FSP_HA_SYNC_ALWAYS)) {
+		/* The standby must have the handle before the client does. */
+		status = tn_promise(NULL);
+		if (!NT_STATUS_IS_OK(status)) {
+			/*
+			 * The caller makes the open non-durable. The delete
+			 * removes a record that reached the daemon anyway.
+			 */
+			tn_unmark(fsp);
+			tn_set(fsp, TRUENAS_FSP_HA_RECORDED, false);
+			tn_mark_delete(fsp->op->global->open_persistent_id);
+		}
+		return status;
+	}
 	return NT_STATUS_OK;
 }
 
@@ -628,10 +652,10 @@ void truenas_hastate_lease(struct files_struct *fsp,
 }
 
 /*
- * smbd released the share mode lock after a lease change: before the reply
- * to a create or to a lease break, after a break timeout or a break
- * message. If the change needs it, wait for the standby. The tick also
- * calls this.
+ * smbd released the share mode lock after a lease change or a rename. It
+ * calls this before the reply to a create, a lease break or a set info, and
+ * after a break timeout or a break message. If the change needs it, wait
+ * for the standby. The tick also calls this.
  */
 void truenas_hastate_settle(void)
 {
@@ -641,7 +665,7 @@ void truenas_hastate_settle(void)
 	}
 	tn_c.owed = false;
 	if (!NT_STATUS_IS_OK(tn_promise(NULL))) {
-		DBG_ERR("lease change not replicated and not fenced\n");
+		DBG_ERR("change not replicated and not fenced\n");
 	}
 }
 
@@ -650,16 +674,18 @@ void truenas_hastate_settle(void)
  * without a delete token survives a disconnect again: it gets a record at
  * the next tick.
  */
-static void tn_delete_cancelled(struct files_struct *fsp)
+/* Returns whether a handle recorded again has sync=always. */
+static bool tn_delete_cancelled(struct files_struct *fsp)
 {
 	struct share_mode_lock *lck = NULL;
 	struct files_struct *s = NULL;
 	struct files_struct **update = NULL;
 	size_t i, n = 0;
+	bool always = false;
 
 	lck = get_existing_share_mode_lock(talloc_tos(), fsp->file_id);
 	if (lck == NULL) {
-		return;
+		return false;
 	}
 	for (s = file_find_di_first(fsp->conn->sconn, fsp->file_id, true);
 	     s != NULL;
@@ -671,6 +697,7 @@ static void tn_delete_cancelled(struct files_struct *fsp)
 			continue;
 		}
 		tn_set(s, TRUENAS_FSP_HA_DELETE_PENDING, false);
+		always |= tn_is(s, TRUENAS_FSP_HA_SYNC_ALWAYS);
 		if (s == fsp) {
 			continue;
 		}
@@ -691,12 +718,15 @@ static void tn_delete_cancelled(struct files_struct *fsp)
 		truenas_hastate_update(update[i]);
 	}
 	TALLOC_FREE(update);
+	return always;
 }
 
 /* Delete on close of fsp changed, see smb_set_file_disposition_info(). */
 void truenas_hastate_delete_on_close(struct files_struct *fsp,
 				     bool delete_on_close)
 {
+	bool always;
+
 	if (!tn_durable_enabled()) {
 		return;
 	}
@@ -704,8 +734,12 @@ void truenas_hastate_delete_on_close(struct files_struct *fsp,
 		tn_delete_pending(fsp);
 		return;
 	}
-	tn_delete_cancelled(fsp);
+	always = tn_delete_cancelled(fsp);
 	truenas_hastate_update(fsp);
+	if (always) {
+		/* The standby must have the handles again before the reply. */
+		(void)tn_promise(NULL);
+	}
 }
 
 /*
@@ -723,6 +757,14 @@ void truenas_hastate_renamed(struct files_struct *fsp)
 		fsp->hastate_change_cookie = sbuf.st_ex_change_cookie;
 	}
 	tn_mark(fsp);
+	if (tn_is(fsp, TRUENAS_FSP_HA_SYNC_ALWAYS)) {
+		/*
+		 * ZFS committed the rename. The standby needs the new name
+		 * before the reply. The wait comes after the share mode lock in
+		 * truenas_hastate_settle().
+		 */
+		tn_c.owed = true;
+	}
 }
 
 /*
@@ -779,6 +821,8 @@ void truenas_hastate_forget_pid(pid_t pid)
 void truenas_hastate_exit(void)
 {
 	tn_this_process();
+	/* The daemon forgets the connections when cleanupd reports the exit. */
+	tn_c.client = NULL;
 	if (tn_c.pending == NULL) {
 		return;
 	}

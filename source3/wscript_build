@@ -664,6 +664,7 @@ bld.SAMBA3_LIBRARY('smbd_base',
                           truenas_hastate/record.c
                           truenas_hastate/restore.c
                           truenas_hastate/send.c
+                          truenas_hastate/clients.c
                           smbd/connection.c
                           smbd/utmp.c
                           smbd/session.c

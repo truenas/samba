@@ -39,3 +39,5 @@ exclude = ["Guid", "DomSid", "LeaseKey"]
 "Cookie" = "smbhad_cookie"
 "Conn" = "smbhad_conn"
 "Batch" = "smbhad_batch"
+"TcpConn" = "smbhad_tcp_conn"
+"ConnList" = "smbhad_conn_list"

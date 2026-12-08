@@ -8,7 +8,7 @@
 //! send or a heartbeat is due. Each `Poll` acknowledges every operation up
 //! to its sequence number.
 
-use super::{BootId, Node, Op, Record};
+use super::{BootId, Conn, Node, Op, Record};
 use crate::auth::{Nonce, Proof};
 use serde::{Deserialize, Serialize};
 use truenas_xdr::XdrUnion;
@@ -99,6 +99,11 @@ pub enum ReplReply {
     /// The primary has nothing to send. The value is its current sequence
     /// number.
     Heartbeat(u64) = 5,
+    /// All SMB client connections of the primary in place of the ones that
+    /// it sent before. The primary sends them only from
+    /// `super::CONNS_VERSION`. They are not part of the copy. They change no
+    /// sequence number and keep a synced mark.
+    Conns(Vec<Conn>) = 6,
 }
 
 #[cfg(test)]
@@ -155,6 +160,12 @@ mod tests {
                 ops: vec![Op::Del(1)],
             }),
             ReplReply::Heartbeat(1001),
+            ReplReply::Conns(vec![Conn {
+                local: [3; 16].into(),
+                local_port: 445,
+                remote: [4; 16].into(),
+                remote_port: 61800,
+            }]),
         ];
         for r in replies {
             assert_eq!(
