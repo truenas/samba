@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use truenas_smbhad::proto::local::{Client, Hello, Origin, Reply, Request};
-use truenas_smbhad::proto::{Op, Protection, Record, SyncLevel};
+use truenas_smbhad::proto::{Conn, Op, Protection, Record, SyncLevel};
 
 /// Starts the primary on A and the standby on B. Waits until A is protected.
 fn pair(lab: &Lab) -> (Node, Node) {
@@ -680,6 +680,39 @@ fn a_submit_that_arrives_after_its_process_was_forgotten_is_dropped() {
     let (_, records) = parent.rehydrate_all(1 << 20);
     assert!(records.is_empty(), "{records:?}");
     parent.done();
+}
+
+#[test]
+fn a_report_that_arrives_after_its_process_was_forgotten_is_dropped() {
+    let lab = Lab::new();
+    let (mut a, mut b) = pair(&lab);
+    let pid = dead_pid();
+    let mut dead = a.smbd(Client::Worker, pid);
+    let mut cleanupd = a.smbd(Client::Cleanupd, 300);
+    cleanupd.forget(truenas_smbhad::proto::Owner { pid, unique_id: 0 });
+    cleanupd.barrier();
+    let conn = Conn {
+        local: A.to_ipv6_mapped().octets().into(),
+        local_port: 445,
+        remote: B.to_ipv6_mapped().octets().into(),
+        remote_port: 50000,
+    };
+    send(&mut dead.stream, &Request::Conns(vec![conn])).unwrap();
+    // The daemon reads in order. It closes the connection at the submit.
+    dead.submit(Vec::new(), SyncLevel::None);
+    let mut buf = [0u8; 1];
+    assert_eq!(dead.stream.read(&mut buf).unwrap_or(0), 0);
+    let mut live = a.smbd(Client::Worker, std::process::id());
+    live.submit(Vec::new(), SyncLevel::Remote);
+    live.submit(Vec::new(), SyncLevel::Remote);
+
+    a.kill();
+    promote(&mut b);
+    let mut parent = b.smbd(Client::Parent, 1);
+    let Reply::PeerConns(conns) = parent.request(&Request::PeerConns) else {
+        panic!("no connections");
+    };
+    assert_eq!(conns, Vec::new());
 }
 
 /// The primary closes the idle connection of a live process. A forget of

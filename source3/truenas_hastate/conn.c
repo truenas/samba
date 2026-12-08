@@ -69,9 +69,10 @@ static void tn_idle_fn(struct tevent_context *ev,
 	if (tn_c.conn == NULL) {
 		return;
 	}
-	/* A process with durable handles keeps its connection. */
+	/* A process with durable handles or clients keeps its connection. */
 	if ((tn_c.pending == NULL) && (tn_c.sconn == NULL) &&
-	    !tn_c.scavenger && (tn_c.last_used + idle <= now)) {
+	    (tn_c.client == NULL) && !tn_c.scavenger &&
+	    (tn_c.last_used + idle <= now)) {
 		tn_disconnect();
 		return;
 	}
@@ -146,6 +147,9 @@ bool tn_connect(uint32_t role)
 	if (tn_c.scavenger && (tn_c.resent_instance != instance)) {
 		tn_resend_disconnected(instance);
 	}
+	if ((tn_c.client != NULL) && (tn_c.conns_instance != instance)) {
+		tn_send_conns();
+	}
 	return (tn_c.conn != NULL);
 }
 
@@ -197,9 +201,10 @@ static void tn_closed_fn(struct tevent_context *ev,
 }
 
 /*
- * A process with durable handles keeps its connection. The daemon closes
- * all connections when it restarts. The process then connects again. The
- * hello has the new instance, and the process sends its handles again.
+ * A process with durable handles or clients keeps its connection. The
+ * daemon closes all connections when it restarts. The process then connects
+ * again. The hello has the new instance. The process sends its handles and
+ * its client connections again.
  * The daemon also closes a connection that is idle for its idle_timeout_ms.
  * Then the instance is the same, and the process sends nothing again.
  */
@@ -207,7 +212,8 @@ void tn_watch(void)
 {
 	if ((tn_c.fde != NULL) || (tn_c.conn == NULL) ||
 	    (tn_c.role != TN_WORKER) ||
-	    ((tn_c.sconn == NULL) && !tn_c.scavenger)) {
+	    ((tn_c.sconn == NULL) && (tn_c.client == NULL) &&
+	     !tn_c.scavenger)) {
 		return;
 	}
 	tn_c.fde = tevent_add_fd(global_event_context(),

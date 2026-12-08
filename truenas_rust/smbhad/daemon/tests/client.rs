@@ -16,7 +16,7 @@ mod common;
 use common::*;
 use std::time::Duration;
 use truenas_smbhad::proto::local::{Client, Origin};
-use truenas_smbhad::proto::{Node, Owner, Protection, SyncLevel};
+use truenas_smbhad::proto::{Conn, Node, Owner, Protection, SyncLevel};
 use truenas_smbhad_client::{Batch, Connection, Error};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,4 +97,64 @@ fn the_client_reports_a_refusal_and_a_closed_connection() {
     a.start("primary");
     let worker = connect(&a, Client::Worker, 100);
     assert_ne!(worker.hello().instance, first, "a new instance");
+}
+
+#[test]
+fn the_next_primary_gets_the_connections_of_the_live_processes() {
+    let lab = Lab::new();
+    let mut a = lab.node("a", 0xa, A, B);
+    let mut b = lab.node("b", 0xb, B, A);
+    a.start("primary");
+    b.start("standby");
+    a.wait_protected();
+    let conn = |port| Conn {
+        local: A.to_ipv6_mapped().octets().into(),
+        local_port: 445,
+        remote: B.to_ipv6_mapped().octets().into(),
+        remote_port: port,
+    };
+    // The standby has a change once it acknowledges a batch that the primary
+    // sent after the change. That is the second batch at the latest.
+    let sync = |c: &mut Connection| {
+        for _ in 0..2 {
+            c.submit(&mut Batch::default(), SyncLevel::Remote)
+                .unwrap()
+                .unwrap();
+        }
+    };
+
+    let mut parent = connect(&a, Client::Parent, 1);
+    parent.set_conns(vec![conn(1)]).unwrap();
+    let e = parent.peer_conns().unwrap_err();
+    assert!(
+        matches!(e, Error::Closed | Error::Io(_)),
+        "a parent that sends them is disconnected: {e:?}"
+    );
+    // A live process keeps its connections when its connection to the
+    // daemon closes.
+    let mut live = connect(&a, Client::Worker, std::process::id());
+    live.set_conns(vec![conn(2)]).unwrap();
+    sync(&mut live);
+    drop(live);
+    let pid = dead_pid();
+    let mut exited = connect(&a, Client::Worker, pid);
+    exited.set_conns(vec![conn(3)]).unwrap();
+    sync(&mut exited);
+    let mut cleanupd = connect(&a, Client::Cleanupd, 300);
+    cleanupd.forget(Owner { pid, unique_id: 0 }).unwrap();
+    sync(&mut cleanupd);
+
+    a.kill();
+    b.set_role("primary");
+    let mut worker = connect(&b, Client::Worker, 100);
+    let e = worker.peer_conns().unwrap_err();
+    assert!(matches!(e, Error::Refused(..)), "{e:?}");
+    let mut parent = connect(&b, Client::Parent, 1);
+    assert_eq!(parent.peer_conns().unwrap(), [conn(2)]);
+    assert!(parent.done().is_ok());
+    assert_eq!(
+        parent.peer_conns().unwrap(),
+        Vec::new(),
+        "the daemon forgets them at done"
+    );
 }

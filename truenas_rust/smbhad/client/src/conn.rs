@@ -18,7 +18,9 @@ use truenas_smbhad_proto::local::{
     Client as Role, Hello, HelloOk, Rehydrate, RehydratePage, Reply, Request,
     Submit, Synced,
 };
-use truenas_smbhad_proto::{MAX_FRAME, Op, Owner, Record, SyncLevel, VERSION};
+use truenas_smbhad_proto::{
+    Conn, MAX_FRAME, Op, Owner, Record, SyncLevel, VERSION,
+};
 
 /// Why a call failed. After an error, the connection is not usable.
 #[derive(Debug)]
@@ -204,6 +206,30 @@ impl Connection {
         match call(&mut self.stream, &Request::Done)? {
             Reply::DoneOk(generation) => Ok(generation),
             other => Err(unexpected("done", &other)),
+        }
+    }
+
+    /// Sends all SMB client connections of this process, in place of the
+    /// ones that it sent before. Only a worker sends them. The daemon does not
+    /// reply.
+    ///
+    /// # Errors
+    ///
+    /// The send failed.
+    pub fn set_conns(&mut self, conns: Vec<Conn>) -> Result<(), Error> {
+        send(&mut self.stream, &Request::Conns(conns))
+    }
+
+    /// Returns the SMB client connections of the other controller when this
+    /// one took over from it. Only the parent asks for them before `done`.
+    ///
+    /// # Errors
+    ///
+    /// The request or the reply failed.
+    pub fn peer_conns(&mut self) -> Result<Vec<Conn>, Error> {
+        match call(&mut self.stream, &Request::PeerConns)? {
+            Reply::PeerConns(conns) => Ok(conns),
+            other => Err(unexpected("peer conns", &other)),
         }
     }
 }

@@ -79,7 +79,8 @@ static NTSTATUS zc_durable_wrap(struct vfs_handle_struct *handle,
 /*
  * TRUENAS_ZFS_DURABLE_NO_SYNC if a flush does not write the data of fsp to
  * disk: the dataset has sync=disabled, or smbd cannot read its sync
- * property. Only truenas_hastate/hooks.c reads it.
+ * property. TRUENAS_ZFS_DURABLE_SYNC_ALWAYS if the dataset has sync=always.
+ * Only truenas_hastate/hooks.c reads them.
  */
 static uint32_t zc_sync_flags(struct vfs_handle_struct *handle,
 			      struct files_struct *fsp)
@@ -96,6 +97,9 @@ static uint32_t zc_sync_flags(struct vfs_handle_struct *handle,
 	}
 	if ((props == NULL) || props->sync_disabled) {
 		return TRUENAS_ZFS_DURABLE_NO_SYNC;
+	}
+	if (props->sync_always && !fsp_is_alternate_stream(fsp)) {
+		return TRUENAS_ZFS_DURABLE_SYNC_ALWAYS;
 	}
 	return 0;
 }
@@ -148,6 +152,10 @@ NTSTATUS zfs_core_durable_disconnect(struct vfs_handle_struct *handle,
 	if (fsp->truenas_fsp_flags & TRUENAS_FSP_HA_DIRTY) {
 		/* read at reconnect by truenas_hastate_open() */
 		flags |= TRUENAS_ZFS_DURABLE_DIRTY;
+	}
+	if (fsp->truenas_fsp_flags & TRUENAS_FSP_HA_SYNC_ALWAYS) {
+		/* tn_resend_disconnected() reads it. */
+		flags |= TRUENAS_ZFS_DURABLE_SYNC_ALWAYS;
 	}
 	/* vfs_default_durable_disconnect() updated fsp->fsp_name->st */
 	status = zc_durable_wrap(handle,

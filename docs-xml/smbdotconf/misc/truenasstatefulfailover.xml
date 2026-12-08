@@ -23,9 +23,15 @@
 	</para>
 
 	<para>A handle with changes that the client did not flush survives
-	only a planned failover. Before it, the controller blocks SMB
-	traffic, syncs its pools and runs
+	a planned failover. Before it, the controller blocks SMB traffic,
+	syncs its pools and runs
 	<command>truenas_smbhad mark-synced</command>.
+	</para>
+
+	<para>On a dataset with sync=always, such a handle also survives a
+	failover after the controller lost power. ZFS commits each change
+	before it returns. The standby has the state of the handle before
+	the client sees the change succeed.
 	</para>
 </description>
 <value type="default">no</value>

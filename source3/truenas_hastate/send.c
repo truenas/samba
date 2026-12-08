@@ -471,6 +471,9 @@ static void tn_resend_locked_fn(struct share_mode_lock *lck,
 	if (st->zc->flags & TRUENAS_ZFS_DURABLE_DIRTY) {
 		rec.flags |= TRUENAS_DURABLE_DIRTY;
 	}
+	if (st->zc->flags & TRUENAS_ZFS_DURABLE_SYNC_ALWAYS) {
+		rec.flags |= TRUENAS_DURABLE_SYNC_ALWAYS;
+	}
 	rec.change_cookie = st->zc->change_cookie;
 	rec.servicepath = st->cookie->servicepath;
 	rec.base_name = st->cookie->base_name;

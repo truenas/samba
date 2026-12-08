@@ -21,7 +21,9 @@ use std::path::Path;
 use std::time::Duration;
 use truenas_smbhad_proto::epoch::EpochFile;
 use truenas_smbhad_proto::local::{Client as Role, Origin, RehydratePage};
-use truenas_smbhad_proto::{MAX_RECORD_BYTES, Node, Owner, Record, SyncLevel};
+use truenas_smbhad_proto::{
+    Conn as WireConn, MAX_RECORD_BYTES, Node, Owner, Record, SyncLevel,
+};
 use truenas_xdr::{Bounded, FixedOpaque, VarOpaque, VarOpaqueRef};
 
 /// The bytes of one lock in a record: start, size, type and flavour.
@@ -822,6 +824,134 @@ pub unsafe extern "C" fn smbhad_done(c: *mut Conn) -> c_int {
     })
 }
 
+/// An SMB client connection. An IPv4 address is in its IPv4-mapped form.
+#[repr(C)]
+#[derive(Debug)]
+pub struct TcpConn {
+    /// The address of the controller
+    pub local: [u8; 16],
+    /// The port of the controller
+    pub local_port: u16,
+    /// The address of the client
+    pub remote: [u8; 16],
+    /// The port of the client
+    pub remote_port: u16,
+}
+
+/// The SMB client connections of the other controller.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ConnList {
+    /// The number of connections
+    pub num_conns: usize,
+    /// The connections
+    pub conns: *const TcpConn,
+}
+
+/// A list and the connections that its pointer points to.
+#[repr(C)]
+struct OwnedConnList {
+    c: ConnList,
+    conns: Vec<TcpConn>,
+}
+
+/// Sends all SMB client connections of this process, in place of the ones
+/// that it sent before. The daemon replicates the connections of all
+/// processes to the standby. It forgets the connections of a process when
+/// cleanupd reports that the process exited. The daemon does not reply.
+///
+/// # Safety
+///
+/// `c` is a connection. `conns` points to `num` connections, or `num` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smbhad_set_conns(
+    c: *mut Conn,
+    conns: *const TcpConn,
+    num: usize,
+) -> c_int {
+    guard(libc::EIO, || {
+        // SAFETY: the caller guarantees a valid connection.
+        let c = unsafe { &mut *c };
+        let list: &[TcpConn] = if num == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller guarantees `num` connections at `conns`.
+            unsafe { std::slice::from_raw_parts(conns, num) }
+        };
+        let list = list
+            .iter()
+            .map(|t| WireConn {
+                local: FixedOpaque(t.local),
+                local_port: u32::from(t.local_port),
+                remote: FixedOpaque(t.remote),
+                remote_port: u32::from(t.remote_port),
+            })
+            .collect();
+        match c.link.set_conns(list) {
+            Ok(()) => 0,
+            Err(e) => errno(&e),
+        }
+    })
+}
+
+/// Reads the SMB client connections of the other controller when this one
+/// took over from it. The daemon forgets them at `smbhad_done()`. Free the
+/// list with `smbhad_conn_list_free()`.
+///
+/// # Safety
+///
+/// `c` is a connection. `out` is valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smbhad_peer_conns(
+    c: *mut Conn,
+    out: *mut *mut ConnList,
+) -> c_int {
+    guard(libc::EIO, || {
+        // SAFETY: the caller guarantees a valid connection.
+        let c = unsafe { &mut *c };
+        let list = match c.link.peer_conns() {
+            Ok(l) => l,
+            Err(e) => return errno(&e),
+        };
+        let conns: Vec<TcpConn> = list
+            .iter()
+            .filter_map(|t| {
+                Some(TcpConn {
+                    local: t.local.0,
+                    local_port: u16::try_from(t.local_port).ok()?,
+                    remote: t.remote.0,
+                    remote_port: u16::try_from(t.remote_port).ok()?,
+                })
+            })
+            .collect();
+        let p = Box::new(OwnedConnList {
+            c: ConnList {
+                num_conns: conns.len(),
+                conns: conns.as_ptr(),
+            },
+            conns,
+        });
+        // SAFETY: the caller guarantees that `out` is valid for a write.
+        unsafe { *out = Box::into_raw(p).cast::<ConnList>() };
+        0
+    })
+}
+
+/// Frees a list of `smbhad_peer_conns()`.
+///
+/// # Safety
+///
+/// `p` is NULL or a list of `smbhad_peer_conns()` that the caller does not
+/// use after the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smbhad_conn_list_free(p: *mut ConnList) {
+    if !p.is_null() {
+        // SAFETY: `smbhad_peer_conns()` made `p` from a `Box<OwnedConnList>`
+        // whose first field is `c`.
+        drop(unsafe { Box::from_raw(p.cast::<OwnedConnList>()) });
+    }
+}
+
 /// Decodes a record. NULL if `buf` is not a record that this version can
 /// restore. Free the record with `smbhad_record_free()`.
 ///
@@ -1081,6 +1211,11 @@ mod tests {
             248
         );
         assert_eq!(std::mem::offset_of!(DurableRecord, locks), 392);
+        assert_eq!(std::mem::size_of::<TcpConn>(), 36);
+        assert_eq!(std::mem::offset_of!(TcpConn, remote), 18);
+        assert_eq!(std::mem::offset_of!(TcpConn, remote_port), 34);
+        assert_eq!(std::mem::size_of::<ConnList>(), 16);
+        assert_eq!(std::mem::offset_of!(ConnList, conns), 8);
     }
 
     #[test]

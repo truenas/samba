@@ -20,6 +20,8 @@ pub const TRUENAS_ZFS_DURABLE_DIRTY: u32 = 0x2;
 /// A flush does not write the data to disk: the dataset has
 /// sync=disabled, or smbd cannot read its sync property.
 pub const TRUENAS_ZFS_DURABLE_NO_SYNC: u32 = 0x4;
+/// The dataset of the file has sync=always.
+pub const TRUENAS_ZFS_DURABLE_SYNC_ALWAYS: u32 = 0x8;
 
 /// Version 1 of the cookie. The data is in the encoded cookie.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

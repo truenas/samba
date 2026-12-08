@@ -35,6 +35,11 @@ pub const TRUENAS_DURABLE_LOCKS_UNSTABLE: u32 = 0x4;
 /// Not a handle: a marker. The file has delete on close. The restore drops
 /// all records of the file.
 pub const TRUENAS_DURABLE_DELETE_PENDING: u32 = 0x10;
+/// The dataset of the file has sync=always, where each change that the
+/// client saw succeed is on disk. The restore keeps the record without a
+/// synced mark even if it is dirty. A reader that does not know the flag
+/// treats a dirty record as unflushed.
+pub const TRUENAS_DURABLE_SYNC_ALWAYS: u32 = 0x0001_0000;
 /// A persistent handle. Reserved: no reader restores it yet, and a reader
 /// that does not know it must not restore it as a durable handle.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -315,10 +320,21 @@ pub(crate) mod tests {
         assert_eq!(decode(&bad), None, "an unknown critical flag");
         set_u32(&mut bad, 4, TRUENAS_DURABLE_DELETE_PENDING);
         assert_eq!(decode(&bad).unwrap().flags, TRUENAS_DURABLE_DELETE_PENDING);
-        set_u32(&mut bad, 4, TRUENAS_DURABLE_DISCONNECTED | 0x0001_0000);
+        set_u32(&mut bad, 4, TRUENAS_DURABLE_DISCONNECTED | 0x0002_0000);
         assert_eq!(
             decode(&bad).unwrap().flags,
-            TRUENAS_DURABLE_DISCONNECTED | 0x0001_0000
+            TRUENAS_DURABLE_DISCONNECTED | 0x0002_0000
+        );
+        // A 27.0.0 reader does not know the flag and must keep the record.
+        assert_eq!(TRUENAS_DURABLE_SYNC_ALWAYS & CRITICAL_FLAGS, 0);
+        set_u32(
+            &mut bad,
+            4,
+            TRUENAS_DURABLE_DIRTY | TRUENAS_DURABLE_SYNC_ALWAYS,
+        );
+        assert_eq!(
+            decode(&bad).unwrap().flags,
+            TRUENAS_DURABLE_DIRTY | TRUENAS_DURABLE_SYNC_ALWAYS
         );
         assert_eq!(decode(&with_ext(&pinned, EXT_CRITICAL | 1)), None);
         assert_eq!(decode(&with_ext(&pinned, 1)).unwrap().exts.len(), 1);

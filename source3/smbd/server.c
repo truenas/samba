@@ -2567,6 +2567,8 @@ quic_disabled:
 		exit_server("Could not bind to any sockets\n");
 	}
 
+	truenas_hastate_reset_clients(ev_ctx);
+
 	TALLOC_FREE(frame);
 	/* make sure we always have a valid stackframe */
 	frame = talloc_stackframe();

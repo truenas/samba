@@ -195,6 +195,7 @@ static void smbd_smb2_setinfo_cleanup(struct tevent_req *req,
 	if (req_state == TEVENT_REQ_DONE) {
 		/* TrueNAS: a flush during the request can clear the flag */
 		(void)truenas_hastate_dirty(state->fsp);
+		truenas_hastate_settle();
 		return;
 	}
 	TALLOC_FREE(state->lck);

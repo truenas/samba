@@ -53,6 +53,7 @@
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
 #include "smbd/smb2_server_ros.h"
+#include "truenas_hastate/truenas_hastate.h"
 
 #undef DBGC_CLASS
 #define DBGC_CLASS DBGC_SMB2
@@ -1802,6 +1803,7 @@ static void smbd_server_connection_terminate_done(struct tevent_req *subreq)
 
 	num_ok = smbXsrv_client_valid_connections(client);
 	if (num_ok > 0) {
+		truenas_hastate_client_conns(client);
 		return;
 	}
 

@@ -7,6 +7,7 @@
 use crate::auth::LinkKey;
 use crate::config::{Config, RoleSetting};
 use crate::ids;
+use crate::proto::Conn;
 use crate::proto::local::Origin;
 use crate::role::{self, Role};
 use crate::serve::{self, Identity};
@@ -46,6 +47,9 @@ pub enum Copy {
         store: Store,
         /// The generation, the tag and the writer.
         header: Header,
+        /// The SMB client connections of the primary. A new primary gives
+        /// them to smbd to reset.
+        conns: Vec<Conn>,
     },
 }
 
@@ -313,9 +317,17 @@ pub fn run(config_path: &Path, log: &Logger) -> Result<(), String> {
             ),
             (Role::Standby, Some(node)) => {
                 if let Some(key) = key {
-                    let (store, header) = match copy {
-                        Copy::Replica { store, header } => (store, header),
-                        _ => (Store::default(), Header::empty(node, boot)),
+                    let (store, header, conns) = match copy {
+                        Copy::Replica {
+                            store,
+                            header,
+                            conns,
+                        } => (store, header, conns),
+                        _ => (
+                            Store::default(),
+                            Header::empty(node, boot),
+                            Vec::new(),
+                        ),
                     };
                     let sb = Standby::new(
                         key,
@@ -325,9 +337,15 @@ pub fn run(config_path: &Path, log: &Logger) -> Result<(), String> {
                         store,
                         header,
                         log.clone(),
-                    );
-                    let (store, header) = standby::run(&cfg, sb, &interrupt);
-                    Copy::Replica { store, header }
+                    )
+                    .with_conns(conns);
+                    let (store, header, conns) =
+                        standby::run(&cfg, sb, &interrupt);
+                    Copy::Replica {
+                        store,
+                        header,
+                        conns,
+                    }
                 } else {
                     crate::notify::ready(log);
                     while !interrupt.wait(Duration::from_secs(3600)) {}

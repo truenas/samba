@@ -99,6 +99,7 @@ struct zfs_dataset_prop
 	bool checksum_enabled;
 	uint64_t record_size;
 	bool sync_disabled;
+	bool sync_always;
 	/* The same after a rename, a reboot and an import of the pool */
 	uint64_t objsetid;
 };
