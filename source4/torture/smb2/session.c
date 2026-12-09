@@ -329,6 +329,9 @@ bool test_session_reauth2(struct torture_context *tctx, struct smb2_tree *tree)
 	bool ret = true;
 	union smb_fileinfo qfinfo;
 	struct cli_credentials *anon_creds = NULL;
+	struct smb2_tree *tree2 = NULL;
+	bool encrypted;
+	NTSTATUS expected;
 
 	/* Add some random component to the file name. */
 	snprintf(fname, sizeof(fname), "session_reauth2_%s.dat",
@@ -350,7 +353,12 @@ bool test_session_reauth2(struct torture_context *tctx, struct smb2_tree *tree)
 					smb2_util_oplock_level("b"),
 					"oplock_level incorrect");
 
-	/* re-authenticate as anonymous */
+	/*
+	 * re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 	torture_assert(tctx, (anon_creds != NULL), "talloc error");
@@ -358,8 +366,22 @@ bool test_session_reauth2(struct torture_context *tctx, struct smb2_tree *tree)
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
+
+	/*
+	 * The session is deleted, if the connection
+	 * is encrypted the server can't decrypt
+	 * our requests anymore and disconnects.
+	 */
+	encrypted = smb2cli_tcon_is_encryption_on(tree->smbXcli);
+	if (encrypted) {
+		expected = NT_STATUS_CONNECTION_DISCONNECTED;
+	} else {
+		expected = NT_STATUS_USER_SESSION_DELETED;
+	}
 
 	/* try to access the file via the old handle */
 
@@ -367,32 +389,31 @@ bool test_session_reauth2(struct torture_context *tctx, struct smb2_tree *tree)
 	qfinfo.generic.level = RAW_FILEINFO_POSITION_INFORMATION;
 	qfinfo.generic.in.file.handle = _h1;
 	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_getinfo_file "
+					   "returned unexpected status");
+	h1 = NULL;
 
-	/* re-authenticate as original user again */
+	/* re-authenticate as original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* try to access the file via the old handle */
-
-	ZERO_STRUCT(qfinfo);
-	qfinfo.generic.level = RAW_FILEINFO_POSITION_INFORMATION;
-	qfinfo.generic.in.file.handle = _h1;
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
 
 done:
 	if (h1 != NULL) {
 		smb2_util_close(tree, *h1);
 	}
 
-	smb2_util_unlink(tree, fname);
+	if (torture_smb2_connection(tctx, &tree2)) {
+		smb2_util_unlink(tree2, fname);
+		talloc_free(tree2);
+	}
 
 	talloc_free(tree);
 
@@ -415,11 +436,14 @@ bool test_session_reauth3(struct torture_context *tctx, struct smb2_tree *tree)
 	bool ret = true;
 	union smb_fileinfo qfinfo;
 	struct cli_credentials *anon_creds = NULL;
+	struct smb2_tree *tree2 = NULL;
 	uint32_t secinfo_flags = SECINFO_OWNER
 				| SECINFO_GROUP
 				| SECINFO_DACL
 				| SECINFO_PROTECTED_DACL
 				| SECINFO_UNPROTECTED_DACL;
+	bool encrypted;
+	NTSTATUS expected;
 
 	/* Add some random component to the file name. */
 	snprintf(fname, sizeof(fname), "session_reauth3_%s.dat",
@@ -453,7 +477,12 @@ bool test_session_reauth3(struct torture_context *tctx, struct smb2_tree *tree)
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"smb2_getinfo_file failed");
 
-	/* re-authenticate as anonymous */
+	/*
+	 * re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 	torture_assert(tctx, (anon_creds != NULL), "talloc error");
@@ -461,8 +490,22 @@ bool test_session_reauth3(struct torture_context *tctx, struct smb2_tree *tree)
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
+
+	/*
+	 * The session is deleted, if the connection
+	 * is encrypted the server can't decrypt
+	 * our requests anymore and disconnects.
+	 */
+	encrypted = smb2cli_tcon_is_encryption_on(tree->smbXcli);
+	if (encrypted) {
+		expected = NT_STATUS_CONNECTION_DISCONNECTED;
+	} else {
+		expected = NT_STATUS_USER_SESSION_DELETED;
+	}
 
 	/* try to access the file via the old handle */
 
@@ -473,35 +516,31 @@ bool test_session_reauth3(struct torture_context *tctx, struct smb2_tree *tree)
 	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
 
 	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_getinfo_file "
+					   "returned unexpected status");
+	h1 = NULL;
 
-	/* re-authenticate as original user again */
+	/* re-authenticate as original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* try to access the file via the old handle */
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _h1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
 
 done:
 	if (h1 != NULL) {
 		smb2_util_close(tree, *h1);
 	}
 
-	smb2_util_unlink(tree, fname);
+	if (torture_smb2_connection(tctx, &tree2)) {
+		smb2_util_unlink(tree2, fname);
+		talloc_free(tree2);
+	}
 
 	talloc_free(tree);
 
@@ -533,6 +572,9 @@ bool test_session_reauth4(struct torture_context *tctx, struct smb2_tree *tree)
 	struct security_descriptor *sd1;
 	struct security_ace ace;
 	struct dom_sid *extra_sid;
+	struct smb2_tree *tree2 = NULL;
+	bool encrypted;
+	NTSTATUS expected;
 
 	/* Add some random component to the file name. */
 	snprintf(fname, sizeof(fname), "session_reauth4_%s.dat",
@@ -568,7 +610,12 @@ bool test_session_reauth4(struct torture_context *tctx, struct smb2_tree *tree)
 
 	sd1 = qfinfo.query_secdesc.out.sd;
 
-	/* re-authenticate as anonymous */
+	/*
+	 * re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 	torture_assert(tctx, (anon_creds != NULL), "talloc error");
@@ -576,8 +623,22 @@ bool test_session_reauth4(struct torture_context *tctx, struct smb2_tree *tree)
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
+
+	/*
+	 * The session is deleted, if the connection
+	 * is encrypted the server can't decrypt
+	 * our requests anymore and disconnects.
+	 */
+	encrypted = smb2cli_tcon_is_encryption_on(tree->smbXcli);
+	if (encrypted) {
+		expected = NT_STATUS_CONNECTION_DISCONNECTED;
+	} else {
+		expected = NT_STATUS_USER_SESSION_DELETED;
+	}
 
 	/* give full access on the file to anonymous */
 
@@ -600,37 +661,31 @@ bool test_session_reauth4(struct torture_context *tctx, struct smb2_tree *tree)
 	sfinfo.set_secdesc.in.sd = sd1;
 
 	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_setinfo_file failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_setinfo_file "
+					   "returned unexpected status");
+	h1 = NULL;
 
-	/* re-authenticate as original user again */
+	/* re-authenticate as original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* re-get the security descriptor */
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _h1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
-
-	ret = true;
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   expected,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
 
 done:
 	if (h1 != NULL) {
 		smb2_util_close(tree, *h1);
 	}
 
-	smb2_util_unlink(tree, fname);
+	if (torture_smb2_connection(tctx, &tree2)) {
+		smb2_util_unlink(tree2, fname);
+		talloc_free(tree2);
+	}
 
 	talloc_free(tree);
 
@@ -665,10 +720,9 @@ bool test_session_reauth5(struct torture_context *tctx, struct smb2_tree *tree)
 				| SECINFO_DACL
 				| SECINFO_PROTECTED_DACL
 				| SECINFO_UNPROTECTED_DACL;
-	struct security_descriptor *f_sd1;
-	struct security_descriptor *d_sd1 = NULL;
-	struct security_ace ace;
-	struct dom_sid *extra_sid;
+	struct smb2_tree *tree2 = NULL;
+	bool encrypted;
+	NTSTATUS expected;
 
 	/* Add some random component to the file name. */
 	snprintf(dname, sizeof(dname), "session_reauth5_%s.d",
@@ -709,9 +763,12 @@ bool test_session_reauth5(struct torture_context *tctx, struct smb2_tree *tree)
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"smb2_getinfo_file failed");
 
-	f_sd1 = qfinfo.query_secdesc.out.sd;
-
-	/* re-authenticate as anonymous */
+	/*
+	 * re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 	torture_assert(tctx, (anon_creds != NULL), "talloc error");
@@ -719,18 +776,27 @@ bool test_session_reauth5(struct torture_context *tctx, struct smb2_tree *tree)
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
+	torture_assert_ntstatus_equal_goto(tctx, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
+
+	/*
+	 * The session is deleted, if the connection
+	 * is encrypted the server can't decrypt
+	 * our requests anymore and disconnects.
+	 */
+	encrypted = smb2cli_tcon_is_encryption_on(tree->smbXcli);
+	if (encrypted) {
+		expected = NT_STATUS_CONNECTION_DISCONNECTED;
+	} else {
+		expected = NT_STATUS_USER_SESSION_DELETED;
+	}
 
 	/* try to rename the file: fails */
 
 	snprintf(fname2, sizeof(fname2), "%s\\file2.dat", dname);
 
-	status = smb2_util_unlink(tree, fname2);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_util_unlink failed");
-
-
 	ZERO_STRUCT(sfinfo);
 	sfinfo.rename_information.level = RAW_SFILEINFO_RENAME_INFORMATION;
 	sfinfo.rename_information.in.file.handle = _h1;
@@ -739,215 +805,21 @@ bool test_session_reauth5(struct torture_context *tctx, struct smb2_tree *tree)
 
 	status = smb2_setinfo_file(tree, &sfinfo);
 	torture_assert_ntstatus_equal_goto(tctx, status,
-					   NT_STATUS_ACCESS_DENIED,
+					   expected,
 					   ret, done, "smb2_setinfo_file "
 					   "returned unexpected status");
-
-	/* re-authenticate as original user again */
-
-	status = smb2_session_setup_spnego(tree->session,
-					   samba_cmdline_get_creds(),
-					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* give full access on the file to anonymous */
-
-	extra_sid = dom_sid_parse_talloc(tctx, SID_NT_ANONYMOUS);
-
-	ZERO_STRUCT(ace);
-	ace.type = SEC_ACE_TYPE_ACCESS_ALLOWED;
-	ace.flags = 0;
-	ace.access_mask = SEC_RIGHTS_FILE_ALL;
-	ace.trustee = *extra_sid;
-
-	status = security_descriptor_dacl_add(f_sd1, &ace);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"security_descriptor_dacl_add failed");
-
-	ZERO_STRUCT(sfinfo);
-	sfinfo.set_secdesc.level = RAW_SFILEINFO_SEC_DESC;
-	sfinfo.set_secdesc.in.file.handle = _h1;
-	sfinfo.set_secdesc.in.secinfo_flags = secinfo_flags;
-	sfinfo.set_secdesc.in.sd = f_sd1;
-
-	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_setinfo_file failed");
-
-	/* re-get the security descriptor */
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _h1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
-
-	/* re-authenticate as anonymous - again */
-
-	anon_creds = cli_credentials_init_anon(mem_ctx);
-	torture_assert(tctx, (anon_creds != NULL), "talloc error");
-
-	status = smb2_session_setup_spnego(tree->session,
-					   anon_creds,
-					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* try to rename the file: fails */
-
-	ZERO_STRUCT(sfinfo);
-	sfinfo.rename_information.level = RAW_SFILEINFO_RENAME_INFORMATION;
-	sfinfo.rename_information.in.file.handle = _h1;
-	sfinfo.rename_information.in.overwrite = true;
-	sfinfo.rename_information.in.new_name = fname2;
-
-	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_equal_goto(tctx, status,
-					   NT_STATUS_ACCESS_DENIED,
-					   ret, done, "smb2_setinfo_file "
-					   "returned unexpected status");
-
-	/* give full access on the parent dir to anonymous */
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _dh1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
-
-	d_sd1 = qfinfo.query_secdesc.out.sd;
-
-	ZERO_STRUCT(ace);
-	ace.type = SEC_ACE_TYPE_ACCESS_ALLOWED;
-	ace.flags = 0;
-	ace.access_mask = SEC_RIGHTS_FILE_ALL;
-	ace.trustee = *extra_sid;
-
-	status = security_descriptor_dacl_add(d_sd1, &ace);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"security_descriptor_dacl_add failed");
-
-	ZERO_STRUCT(sfinfo);
-	sfinfo.set_secdesc.level = RAW_SFILEINFO_SEC_DESC;
-	sfinfo.set_secdesc.in.file.handle = _dh1;
-	sfinfo.set_secdesc.in.secinfo_flags = secinfo_flags;
-	sfinfo.set_secdesc.in.secinfo_flags = SECINFO_DACL;
-	sfinfo.set_secdesc.in.sd = d_sd1;
-
-	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_setinfo_file failed");
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _dh1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
-
-	status = smb2_util_close(tree, _dh1);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_util_close failed");
 	dh1 = NULL;
+	h1 = NULL;
 
-	/* try to rename the file: still fails */
-
-	ZERO_STRUCT(sfinfo);
-	sfinfo.rename_information.level = RAW_SFILEINFO_RENAME_INFORMATION;
-	sfinfo.rename_information.in.file.handle = _h1;
-	sfinfo.rename_information.in.overwrite = true;
-	sfinfo.rename_information.in.new_name = fname2;
-
-	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_equal_goto(tctx, status,
-					NT_STATUS_ACCESS_DENIED,
-					ret, done, "smb2_setinfo_file "
-					"returned unexpected status");
-
-	/* re-authenticate as original user - again */
+	/* re-authenticate as original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_session_setup_spnego failed");
-
-	/* rename the file - for verification that it works */
-
-	ZERO_STRUCT(sfinfo);
-	sfinfo.rename_information.level = RAW_SFILEINFO_RENAME_INFORMATION;
-	sfinfo.rename_information.in.file.handle = _h1;
-	sfinfo.rename_information.in.overwrite = true;
-	sfinfo.rename_information.in.new_name = fname2;
-
-	status = smb2_setinfo_file(tree, &sfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_setinfo_file failed");
-
-	/* closs the file, check it is gone and reopen under the new name */
-
-	status = smb2_util_close(tree, _h1);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_util_close failed");
-	ZERO_STRUCT(io1);
-
-	smb2_generic_create_share(&io1,
-				  NULL /* lease */, false /* dir */,
-				  fname,
-				  NTCREATEX_DISP_OPEN,
-				  smb2_util_share_access(""),
-				  smb2_util_oplock_level("b"),
-				  0 /* leasekey */, 0 /* leasestate */);
-
-	status = smb2_create(tree, mem_ctx, &io1);
 	torture_assert_ntstatus_equal_goto(tctx, status,
-					NT_STATUS_OBJECT_NAME_NOT_FOUND,
-					ret, done, "smb2_create "
-					"returned unexpected status");
-
-	ZERO_STRUCT(io1);
-
-	smb2_generic_create_share(&io1,
-				  NULL /* lease */, false /* dir */,
-				  fname2,
-				  NTCREATEX_DISP_OPEN,
-				  smb2_util_share_access(""),
-				  smb2_util_oplock_level("b"),
-				  0 /* leasekey */, 0 /* leasestate */);
-
-	status = smb2_create(tree, mem_ctx, &io1);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_create failed");
-	_h1 = io1.out.file.handle;
-	h1 = &_h1;
-	CHECK_CREATED(tctx, &io1, EXISTED, FILE_ATTRIBUTE_ARCHIVE);
-	torture_assert_int_equal(tctx, io1.out.oplock_level,
-					smb2_util_oplock_level("b"),
-					"oplock_level incorrect");
-
-	/* try to access the file via the old handle */
-
-	ZERO_STRUCT(qfinfo);
-
-	qfinfo.query_secdesc.level = RAW_FILEINFO_SEC_DESC;
-	qfinfo.query_secdesc.in.file.handle = _h1;
-	qfinfo.query_secdesc.in.secinfo_flags = secinfo_flags;
-
-	status = smb2_getinfo_file(tree, mem_ctx, &qfinfo);
-	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
-					"smb2_getinfo_file failed");
+					   expected,
+					   ret, done, "smb2_session_setup_spnego "
+					   "returned unexpected status");
 
 done:
 	if (dh1 != NULL) {
@@ -957,7 +829,10 @@ done:
 		smb2_util_close(tree, *h1);
 	}
 
-	smb2_deltree(tree, dname);
+	if (torture_smb2_connection(tctx, &tree2)) {
+		smb2_deltree(tree2, dname);
+		talloc_free(tree2);
+	}
 
 	talloc_free(tree);
 
@@ -1076,6 +951,207 @@ done:
 	return ret;
 }
 
+/**
+ * test reauth from anonymous to an authenticated user
+ */
+static bool test_session_reauth7(struct torture_context *tctx,
+				 struct smb2_tree *tree0)
+{
+	const char *host = torture_setting_string(tctx, "host", NULL);
+	const char *share = "IPC$";
+	char *unc = NULL;
+	struct smb2_transport *transport0 = tree0->session->transport;
+	struct cli_credentials *anon_creds = NULL;
+	struct smbcli_options options;
+	struct smb2_transport *transport = NULL;
+	struct smb2_session *anon_session = NULL;
+	struct smb2_tree *anon_tree = NULL;
+	NTSTATUS status;
+	bool ok = true;
+	struct tevent_req *subreq = NULL;
+	uint32_t timeout_msec;
+	const char *share_name = torture_setting_string(tctx, "share", NULL);
+	char *share_unc = NULL;
+	struct smb2_tree *share_tree = NULL;
+	struct smb2_tree *create_tree = NULL;
+	char fname[256];
+	struct smb2_create io;
+	bool reauth_allowed = false;
+	NTSTATUS expected;
+
+	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_00) {
+		torture_skip(tctx,
+			     "Can't test without SMB3 support");
+	}
+
+	unc = talloc_asprintf(tctx, "\\\\%s\\%s", host, share);
+	torture_assert(tctx, unc != NULL, "talloc_asprintf");
+
+	share_unc = talloc_asprintf(tctx, "\\\\%s\\%s", host, share_name);
+	torture_assert(tctx, share_unc != NULL, "talloc_asprintf");
+
+	/* Add some random component to the file name. */
+	snprintf(fname, sizeof(fname), "session_reauth7_%s.dat",
+		 generate_random_str(tctx, 8));
+
+	anon_creds = cli_credentials_init_anon(tctx);
+	torture_assert(tctx, anon_creds != NULL, "cli_credentials_init_anon");
+	ok = cli_credentials_set_smb_signing(anon_creds,
+					     SMB_SIGNING_REQUIRED,
+					     CRED_SPECIFIED);
+	torture_assert(tctx, ok, "cli_credentials_set_smb_signing");
+	ok = cli_credentials_set_smb_ipc_signing(anon_creds,
+						 SMB_SIGNING_REQUIRED,
+						 CRED_SPECIFIED);
+	torture_assert(tctx, ok, "cli_credentials_set_smb_ipc_signing");
+	ok = cli_credentials_set_smb_encryption(anon_creds,
+						SMB_ENCRYPTION_OFF,
+						CRED_SPECIFIED);
+	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
+
+	options = transport0->options;
+	options.client_guid = GUID_random();
+	options.only_negprot = true;
+	options.signing = SMB_SIGNING_REQUIRED;
+
+	status = smb2_connect(tctx,
+			      host,
+			      lpcfg_smb_ports(tctx->lp_ctx),
+			      share,
+			      lpcfg_resolve_context(tctx->lp_ctx),
+			      anon_creds,
+			      &anon_tree,
+			      tctx->ev,
+			      &options,
+			      lpcfg_socket_options(tctx->lp_ctx),
+			      lpcfg_gensec_settings(tctx, tctx->lp_ctx));
+	torture_assert_ntstatus_ok(tctx, status, "smb2_connect failed");
+	anon_session = anon_tree->session;
+	transport = anon_session->transport;
+
+	anon_session->anonymous_session_key = true;
+	smb2cli_session_torture_anonymous_signing(anon_session->smbXcli, true);
+
+	status = smb2_session_setup_spnego(anon_session,
+					   anon_creds,
+					   0 /* previous_session_id */);
+	torture_assert_ntstatus_ok(tctx, status,
+				   "smb2_session_setup_spnego failed");
+
+	ok = smbXcli_session_is_authenticated(anon_session->smbXcli);
+	torture_assert(tctx, !ok, "smbXcli_session_is_authenticated(anon) wrong");
+
+	timeout_msec = transport->options.request_timeout * 1000;
+	subreq = smb2cli_tcon_send(tctx,
+				   tctx->ev,
+				   transport->conn,
+				   timeout_msec,
+				   anon_session->smbXcli,
+				   anon_tree->smbXcli,
+				   0, /* flags */
+				   unc);
+	torture_assert(tctx, subreq != NULL, "smb2cli_tcon_send");
+
+	torture_assert(tctx,
+		       tevent_req_poll_ntstatus(subreq, tctx->ev, &status),
+		       "tevent_req_poll_ntstatus");
+
+	status = smb2cli_tcon_recv(subreq);
+	TALLOC_FREE(subreq);
+	torture_assert_ntstatus_ok(tctx, status, "smb2cli_tcon_recv");
+
+	/*
+	 * re-authenticate as the authenticated user,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
+	status = smb2_session_setup_spnego(anon_session,
+					   samba_cmdline_get_creds(),
+					   0 /* previous_session_id */);
+	if (NT_STATUS_IS_OK(status)) {
+		/*
+		 * The server allowed the upgrade,
+		 * check what the session can do now
+		 * and fail at the end.
+		 */
+		torture_comment(tctx, "reauth from anonymous to an "
+				"authenticated user was allowed\n");
+		reauth_allowed = true;
+		expected = NT_STATUS_OK;
+	} else {
+		torture_assert_ntstatus_equal(tctx, status,
+					      NT_STATUS_ACCESS_DENIED,
+					      "smb2_session_setup_spnego "
+					      "returned unexpected status");
+		expected = NT_STATUS_USER_SESSION_DELETED;
+	}
+
+	ok = smbXcli_conn_is_connected(transport->conn);
+	torture_assert(tctx, ok, "smbXcli_conn_is_connected");
+
+	/* tree connect to the share */
+	share_tree = smb2_tree_init(anon_session, tctx, false);
+	torture_assert(tctx, share_tree != NULL, "smb2_tree_init");
+
+	subreq = smb2cli_tcon_send(tctx,
+				   tctx->ev,
+				   transport->conn,
+				   timeout_msec,
+				   anon_session->smbXcli,
+				   share_tree->smbXcli,
+				   0, /* flags */
+				   share_unc);
+	torture_assert(tctx, subreq != NULL, "smb2cli_tcon_send");
+
+	torture_assert(tctx,
+		       tevent_req_poll_ntstatus(subreq, tctx->ev, &status),
+		       "tevent_req_poll_ntstatus");
+
+	status = smb2cli_tcon_recv(subreq);
+	TALLOC_FREE(subreq);
+	torture_assert_ntstatus_equal(tctx, status, expected,
+				      "smb2cli_tcon_recv(share)");
+
+	/*
+	 * create a file on the share,
+	 * if the tree connect failed we use
+	 * the existing IPC$ tree connect.
+	 */
+	if (reauth_allowed) {
+		create_tree = share_tree;
+	} else {
+		create_tree = anon_tree;
+	}
+
+	ZERO_STRUCT(io);
+	io.in.desired_access = SEC_RIGHTS_FILE_ALL;
+	io.in.file_attributes = FILE_ATTRIBUTE_NORMAL;
+	io.in.create_disposition = NTCREATEX_DISP_OPEN_IF;
+	io.in.share_access = smb2_util_share_access("RWD");
+	io.in.create_options = NTCREATEX_OPTIONS_DELETE_ON_CLOSE;
+	io.in.fname = fname;
+
+	status = smb2_create(create_tree, tctx, &io);
+	torture_assert_ntstatus_equal(tctx, status, expected,
+				      "smb2_create");
+	if (NT_STATUS_IS_OK(status)) {
+		torture_comment(tctx, "created %s on %s\n",
+				fname, share_unc);
+		smb2_util_close(create_tree, io.out.file.handle);
+	}
+
+	ok = smbXcli_conn_is_connected(transport->conn);
+	torture_assert(tctx, ok, "smbXcli_conn_is_connected");
+
+	torture_assert(tctx, !reauth_allowed,
+		       "reauth from anonymous to an "
+		       "authenticated user was allowed");
+
+	TALLOC_FREE(share_tree);
+	TALLOC_FREE(anon_tree);
+	return true;
+}
 
 static bool test_session_expire1i(struct torture_context *tctx,
 				  bool force_signing,
@@ -6220,6 +6296,7 @@ struct torture_suite *torture_smb2_session_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "reauth4", test_session_reauth4);
 	torture_suite_add_1smb2_test(suite, "reauth5", test_session_reauth5);
 	torture_suite_add_1smb2_test(suite, "reauth6", test_session_reauth6);
+	torture_suite_add_1smb2_test(suite, "reauth7", test_session_reauth7);
 	torture_suite_add_simple_test(suite, "expire1n", test_session_expire1n);
 	torture_suite_add_simple_test(suite, "expire1s", test_session_expire1s);
 	torture_suite_add_simple_test(suite, "expire1e", test_session_expire1e);
