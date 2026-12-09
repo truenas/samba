@@ -164,6 +164,10 @@ chmod 0777 /tank/recn/child
 # exercising the two-level shared parent chain (.recycle and .recycle/<domain>).
 zfs create -o acltype=posix -o casesensitivity=insensitive -o atime=off tank/recad
 chmod 0777 /tank/recad
+# A case-sensitive dataset for [smb3_posix_share] and [tmp].
+zfs create -o acltype=nfsv4 -o aclmode=passthrough -o aclinherit=passthrough \
+           -o casesensitivity=sensitive -o atime=off tank/unix
+chmod 0777 /tank/unix
 # SMB auditing datasets: audited shares and the unaudited reference share.
 for ds in audit auditref; do
   zfs create -o acltype=nfsv4 -o aclmode=passthrough -o aclinherit=passthrough \
@@ -421,6 +425,39 @@ cat > /etc/smb4.conf <<CONF
     smb3 unix extensions = no
     nfs4:mode = simple
     nfs4:acedup = merge
+
+[zposix]
+    # A Multi-Protocol share as middleware writes it: the stack of the
+    # default purpose with the SMB3 POSIX extensions, for truenas.posix.
+    # smbtorture makes symlinks and special files below the path, which
+    # it gets as torture:posix_path.
+    path = /tank/acl
+    read only = no
+    vfs objects = fruit truenas_streams_xattr shadow_copy_zfs ixnas zfs_core io_uring
+    smbd max xattr size = 2097152
+    ea support = no
+    posix locking = no
+    oplocks = no
+    level2 oplocks = no
+    smb3 unix extensions = yes
+    fruit:metadata = stream
+    fruit:resource = stream
+    fruit:convert_adouble = no
+    nfs4:mode = simple
+    nfs4:acedup = merge
+
+[smb3_posix_share]
+    # [zposix] for upstream's tests. samba.tests.smb3unix has the names of
+    # its two shares, and expects case-sensitive names and all mode bits.
+    copy = zposix
+    path = /tank/unix
+    create mask = 07777
+    directory mask = 07777
+    mangled names = no
+
+[tmp]
+    copy = smb3_posix_share
+
 [zfruit]
     # Stream-backed metadata and resource forks, in middleware's object
     # order, for truenas.fruit.
@@ -1052,6 +1089,79 @@ for share in zacl zkdos; do
 done
 
 echo "=========================================="
+echo "SMB3 POSIX extensions (truenas.posix)"
+echo "=========================================="
+# smbtorture makes the symlinks and special files on the server, below the
+# path of [zposix]. The listing of a symlink aborted smbd (NAS-145702).
+POSIX_TESTS=""
+for t in symlink_listing symlink_getinfo special_files other_levels \
+         overflow reparse_attr reparse_keep symlink_ops symlink_escape \
+         symlink_times_escape fifo_open fifo_race deleted_open \
+         delete_links mkdir_vanish mkdir_race create_modes \
+         reparse_stress stress; do
+  POSIX_TESTS="$POSIX_TESTS truenas.posix.$t"
+done
+# shellcheck disable=SC2086 # one argument per test
+if tn_torture //127.0.0.1/zposix -U 'smbtest%testpass123' \
+     --option=torture:posix_path=/tank/acl $POSIX_TESTS; then
+  echo "truenas.posix suite PASSED"
+else
+  echo "ERROR: truenas.posix suite FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+
+echo "=========================================="
+echo "SMB3 POSIX extensions and reparse points (upstream's python tests)"
+echo "=========================================="
+# The package has samba.tests. smb3unix expects the RID 1000 for the user,
+# which the first user of the passdb has.
+if SERVER=127.0.0.1 SERVER_IP=127.0.0.1 DOMAIN=WORKGROUP \
+   USERNAME=smbtest PASSWORD=testpass123 \
+   SAMSID="$(net getlocalsid | awk '{ print $NF }')" \
+   SMB_CONF_PATH=/etc/smb4.conf SERVERCONFFILE=/etc/smb4.conf PREFIX=/tank/unix \
+   python3 - samba.tests.smb3unix samba.tests.reparsepoints <<'PY'
+import sys
+import unittest
+
+SKIP = {
+    # Samba sets no reparse point on a directory (selftest/knownfail.d/reparse)
+    "test_create_reparse_directory",
+    "test_create_reparse_nonempty_directory",
+    # These make the fifo and the socket with SMB1
+    "test_fifo_reparse",
+    "test_sock_reparse",
+    # It expects an allocation size of 4096 bytes
+    "test_posix_perm_files",
+}
+
+
+def name(test):
+    return test.id().rpartition(".")[2]
+
+
+def tests_of(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            yield from tests_of(t)
+        else:
+            yield t
+
+
+tests = list(tests_of(
+    unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])))
+gone = SKIP - {name(t) for t in tests}
+if gone:
+    sys.exit(f"not in the tests any more: {sorted(gone)}")
+result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(
+    unittest.TestSuite(t for t in tests if name(t) not in SKIP))
+sys.exit(not result.wasSuccessful() or bool(result.skipped))
+PY
+then
+  echo "samba.tests PASSED"
+else
+  echo "ERROR: samba.tests FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+
+echo "=========================================="
 echo "vfs_worm (truenas.worm)"
 echo "=========================================="
 if tn_torture //127.0.0.1/zworm -U 'smbtest%testpass123' \
@@ -1324,29 +1434,35 @@ done
 echo "  [zrecad] recycled to $found; both shared parents read-only+root, leaf owned by smbtest"
 
 echo "=========================================="
-echo "Upstream SMB2 protocol regression (vanilla share)"
+echo "Upstream SMB2 protocol regression"
 echo "=========================================="
-# Upstream suites that pass cleanly against this plain ZFS share. The broader
-# smb2.* set (create/rename/dir/lock/read/rw/getinfo/setinfo/compound/
+# Upstream suites that pass cleanly, on the plain ZFS share [zvanilla] or on the
+# production stack of [smb3_posix_share], which has streams and an ACL backend.
+# The broader smb2.* set (create/rename/dir/lock/read/rw/getinfo/setinfo/
 # compound_async/notify/fileid/name-mangling/charset) is deferred: those assume
-# Samba's selftest reference share (streams + EAs + an ACL backend) and an
-# extensive per-test knownfail list, which is out of scope for this smoke test.
+# Samba's selftest reference share and an extensive per-test knownfail list,
+# which is out of scope for this smoke test.
 # Each suite runs independently; the step fails if any regress.
 SMB2_SUITES="smb2.compound_find smb2.sharemode smb2.deny \
 smb2.ioctl.copy_chunk_simple smb2.ioctl.copy_chunk_multi smb2.ioctl.copy_chunk_tiny"
+SMB2_STACK_SUITES="smb2.compound smb2.delete-on-close-perms smb2.mkdir \
+smb2.openattr smb2.tcon"
 smb2_fail=0
-set +e
-for s in $SMB2_SUITES; do
-  if "$SMBTORTURE" //127.0.0.1/zvanilla -U 'smbtest%testpass123' "$s" \
-       >"/tmp/tort-$s.log" 2>&1; then
-    echo "  PASS $s"
+smb2_suite() {
+  # suite $2 on share $1
+  if "$SMBTORTURE" "//127.0.0.1/$1" -U 'smbtest%testpass123' "$2" \
+       >"/tmp/tort-$2.log" 2>&1; then
+    echo "  PASS $2 on [$1]"
   else
-    echo "  FAIL $s"; smb2_fail=$((smb2_fail + 1))
+    echo "  FAIL $2 on [$1]"; smb2_fail=$((smb2_fail + 1))
     # Surface every failing subtest (a blind tail misses failures that scroll
     # off when later subtests in the same suite pass).
-    grep -A2 -E '^(failure|error):' "/tmp/tort-$s.log" | head -60
+    grep -A2 -E '^(failure|error):' "/tmp/tort-$2.log" | head -60
   fi
-done
+}
+set +e
+for s in $SMB2_SUITES; do smb2_suite zvanilla "$s"; done
+for s in $SMB2_STACK_SUITES; do smb2_suite smb3_posix_share "$s"; done
 set -e
 if [ "$smb2_fail" -ne 0 ]; then
   echo "ERROR: $smb2_fail upstream smb2 suite(s) failed"; exit 1
