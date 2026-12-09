@@ -3419,6 +3419,62 @@ static bool test_session_bind_negative_smb3encGtoCd(struct torture_context *tctx
 	return ret;
 }
 
+/*
+ * Check if the server supports the SMB2_SIGNING_CAPABILITIES negotiate
+ * context, by negotiating a new SMB 3.1.1 connection that only offers
+ * HMAC-SHA256: without the context the server uses AES-128-CMAC.
+ *
+ * transport0 can't tell, it negotiated with the default list, where
+ * the server picks AES-128-CMAC in both cases.
+ */
+static bool test_session_signing_negotiation_supported(struct torture_context *tctx,
+							struct smb2_transport *transport0)
+{
+	const char *host = torture_setting_string(tctx, "host", NULL);
+	const char *share = torture_setting_string(tctx, "share", NULL);
+	struct cli_credentials *credentials = samba_cmdline_get_creds();
+	struct smbcli_options options = transport0->options;
+	struct smb2_tree *tree = NULL;
+	uint16_t algo;
+	NTSTATUS status;
+
+	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
+		return false;
+	}
+
+	options.client_guid = GUID_random();
+	options.min_protocol = PROTOCOL_SMB3_11;
+	options.max_protocol = PROTOCOL_SMB3_11;
+	options.only_negprot = true;
+	options.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
+		.num_algos = 1,
+		.algos = {
+			SMB2_SIGNING_HMAC_SHA256,
+		},
+	};
+
+	status = smb2_connect(tctx,
+			      host,
+			      lpcfg_smb_ports(tctx->lp_ctx),
+			      share,
+			      lpcfg_resolve_context(tctx->lp_ctx),
+			      credentials,
+			      &tree,
+			      tctx->ev,
+			      &options,
+			      lpcfg_socket_options(tctx->lp_ctx),
+			      lpcfg_gensec_settings(tctx, tctx->lp_ctx)
+			      );
+	if (!NT_STATUS_IS_OK(status)) {
+		return false;
+	}
+
+	algo = smb2cli_conn_server_signing_algo(tree->session->transport->conn);
+	TALLOC_FREE(tree);
+
+	return algo == SMB2_SIGNING_HMAC_SHA256;
+}
+
 static bool test_session_bind_negative_smb3signCtoHs(struct torture_context *tctx, struct smb2_tree *tree0)
 {
 	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
@@ -3434,7 +3490,7 @@ static bool test_session_bind_negative_smb3signCtoHs(struct torture_context *tct
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -3491,7 +3547,7 @@ static bool test_session_bind_negative_smb3signCtoHd(struct torture_context *tct
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -3549,7 +3605,7 @@ static bool test_session_bind_negative_smb3signHtoCs(struct torture_context *tct
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -3606,7 +3662,7 @@ static bool test_session_bind_negative_smb3signHtoCd(struct torture_context *tct
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -3645,1502 +3701,6 @@ static bool test_session_bind_negative_smb3signHtoCd(struct torture_context *tct
 						 credentials,
 						 &options1, &options2,
 						 NT_STATUS_OK);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signHtoGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signHtoGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signCtoGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signCtoGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoCs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoCd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoHs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoHd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneGtoCs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneGtoCd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneGtoHs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneGtoHd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneCtoGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneCtoGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneHtoGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3sneHtoGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-	options1.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_CCM,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-	options2.smb3_capabilities.encryption = (struct smb3_encryption_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_ENCRYPTION_AES128_GCM,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signC30toGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_00;
-	options1.max_protocol = PROTOCOL_SMB3_02;
-	options1.signing = SMB_SIGNING_REQUIRED;
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_11;
-	options2.max_protocol = PROTOCOL_SMB3_11;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signC30toGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_00;
-	options1.max_protocol = PROTOCOL_SMB3_02;
-	options1.signing = SMB_SIGNING_REQUIRED;
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_11;
-	options2.max_protocol = PROTOCOL_SMB3_11;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signH2XtoGs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-	bool encrypted;
-
-	encrypted = smb2cli_tcon_is_encryption_on(tree0->smbXcli);
-	if (encrypted) {
-		torture_skip(tctx,
-			     "Can't test SMB 2.10 if encryption is required");
-	}
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_OFF,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB2_02;
-	options1.max_protocol = PROTOCOL_SMB2_10;
-	options1.signing = SMB_SIGNING_REQUIRED;
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_11;
-	options2.max_protocol = PROTOCOL_SMB3_11;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signH2XtoGd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-	bool encrypted;
-
-	encrypted = smb2cli_tcon_is_encryption_on(tree0->smbXcli);
-	if (encrypted) {
-		torture_skip(tctx,
-			     "Can't test SMB 2.10 if encryption is required");
-	}
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_OFF,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB2_02;
-	options1.max_protocol = PROTOCOL_SMB2_10;
-	options1.signing = SMB_SIGNING_REQUIRED;
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_11;
-	options2.max_protocol = PROTOCOL_SMB3_11;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_NOT_SUPPORTED);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoC30s(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_00;
-	options2.max_protocol = PROTOCOL_SMB3_02;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoC30d(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB3_00;
-	options2.max_protocol = PROTOCOL_SMB3_02;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoH2Xs(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-	bool encrypted;
-
-	encrypted = smb2cli_tcon_is_encryption_on(tree0->smbXcli);
-	if (encrypted) {
-		torture_skip(tctx,
-			     "Can't test SMB 2.10 if encryption is required");
-	}
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* same client guid */
-	options2 = options1;
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB2_02;
-	options2.max_protocol = PROTOCOL_SMB2_10;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
-	talloc_free(tree0);
-	return ret;
-}
-
-static bool test_session_bind_negative_smb3signGtoH2Xd(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials0 = samba_cmdline_get_creds();
-	struct cli_credentials *credentials = NULL;
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	struct smbcli_options options2;
-	bool ok;
-	bool encrypted;
-
-	encrypted = smb2cli_tcon_is_encryption_on(tree0->smbXcli);
-	if (encrypted) {
-		torture_skip(tctx,
-			     "Can't test SMB 2.10 if encryption is required");
-	}
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	credentials = cli_credentials_shallow_copy(tctx, credentials0);
-	torture_assert(tctx, credentials != NULL, "cli_credentials_shallow_copy");
-	ok = cli_credentials_set_smb_encryption(credentials,
-						SMB_ENCRYPTION_REQUIRED,
-						CRED_SPECIFIED);
-	torture_assert(tctx, ok, "cli_credentials_set_smb_encryption");
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
-		},
-	};
-
-	/* different client guid */
-	options2 = options1;
-	options2.client_guid = GUID_random();
-	options2.only_negprot = true;
-	options2.min_protocol = PROTOCOL_SMB2_02;
-	options2.max_protocol = PROTOCOL_SMB2_10;
-	options2.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_HMAC_SHA256,
-		},
-	};
-
-	ret = test_session_bind_negative_smbXtoX(tctx, __func__,
-						 credentials,
-						 &options1, &options2,
-						 NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
 	talloc_free(tree0);
 	return ret;
 }
@@ -5312,7 +3872,7 @@ static bool test_session_signing_hmac_sha_256(struct torture_context *tctx, stru
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -5337,6 +3897,75 @@ static bool test_session_signing_hmac_sha_256(struct torture_context *tctx, stru
 	return ret;
 }
 
+/*
+ * AES-128-GMAC (0x0002) reuses nonces on session binds,
+ * see CVE-2026-126983, so the server must not select it
+ * anymore, even if the client offers it first.
+ */
+static bool test_session_signing_aes_128_gmac_broken(struct torture_context *tctx,
+						     struct smb2_tree *tree0)
+{
+	const char *host = torture_setting_string(tctx, "host", NULL);
+	const char *share = torture_setting_string(tctx, "share", NULL);
+	struct cli_credentials *credentials = samba_cmdline_get_creds();
+	struct smb2_transport *transport0 = tree0->session->transport;
+	struct smbcli_options options1;
+	struct smb2_tree *tree1 = NULL;
+	uint16_t algo;
+	NTSTATUS status;
+	bool ret = false;
+
+	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
+		torture_skip(tctx,
+			     "Can't test without SMB 3.1.1 support");
+	}
+
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
+		torture_skip(tctx,
+			     "Can't test without SMB 3.1.1 signing negotiation support");
+	}
+
+	options1 = transport0->options;
+	options1.client_guid = GUID_random();
+	options1.min_protocol = PROTOCOL_SMB3_11;
+	options1.max_protocol = PROTOCOL_SMB3_11;
+	options1.only_negprot = true;
+	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
+		.num_algos = 2,
+		.algos = {
+			SMB2_SIGNING_AES128_GMAC_BROKEN,
+			SMB2_SIGNING_AES128_CMAC,
+		},
+	};
+
+	status = smb2_connect(tctx,
+			      host,
+			      lpcfg_smb_ports(tctx->lp_ctx),
+			      share,
+			      lpcfg_resolve_context(tctx->lp_ctx),
+			      credentials,
+			      &tree1,
+			      tctx->ev,
+			      &options1,
+			      lpcfg_socket_options(tctx->lp_ctx),
+			      lpcfg_gensec_settings(tctx, tctx->lp_ctx)
+			      );
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"smb2_connect options1 failed");
+
+	algo = smb2cli_conn_server_signing_algo(tree1->session->transport->conn);
+	torture_assert_int_equal_goto(tctx, algo,
+				      SMB2_SIGNING_AES128_CMAC,
+				      ret, done,
+				      "AES-128-GMAC must not be selected");
+
+	ret = true;
+done:
+	TALLOC_FREE(tree1);
+	TALLOC_FREE(tree0);
+	return ret;
+}
+
 static bool test_session_signing_aes_128_cmac(struct torture_context *tctx, struct smb2_tree *tree0)
 {
 	struct cli_credentials *credentials = samba_cmdline_get_creds();
@@ -5356,7 +3985,7 @@ static bool test_session_signing_aes_128_cmac(struct torture_context *tctx, stru
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -5370,50 +3999,6 @@ static bool test_session_signing_aes_128_cmac(struct torture_context *tctx, stru
 		.num_algos = 1,
 		.algos = {
 			SMB2_SIGNING_AES128_CMAC,
-		},
-	};
-
-	ret = test_session_sign_enc(tctx,
-				    __func__,
-				    credentials,
-				    &options1);
-	TALLOC_FREE(tree0);
-	return ret;
-}
-
-static bool test_session_signing_aes_128_gmac(struct torture_context *tctx, struct smb2_tree *tree0)
-{
-	struct cli_credentials *credentials = samba_cmdline_get_creds();
-	bool ret = false;
-	struct smb2_transport *transport0 = tree0->session->transport;
-	struct smbcli_options options1;
-	bool encrypted;
-
-	encrypted = smb2cli_tcon_is_encryption_on(tree0->smbXcli);
-	if (encrypted) {
-		torture_skip(tctx,
-			     "Can't test signing only if encryption is required");
-	}
-
-	if (smbXcli_conn_protocol(transport0->conn) < PROTOCOL_SMB3_11) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 support");
-	}
-
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
-		torture_skip(tctx,
-			     "Can't test without SMB 3.1.1 signing negotiation support");
-	}
-
-	options1 = transport0->options;
-	options1.client_guid = GUID_random();
-	options1.min_protocol = PROTOCOL_SMB3_11;
-	options1.max_protocol = PROTOCOL_SMB3_11;
-	options1.signing = SMB_SIGNING_REQUIRED;
-	options1.smb3_capabilities.signing = (struct smb3_signing_capabilities) {
-		.num_algos = 1,
-		.algos = {
-			SMB2_SIGNING_AES128_GMAC,
 		},
 	};
 
@@ -5439,7 +4024,7 @@ static bool test_session_encryption_aes_128_ccm(struct torture_context *tctx, st
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -5485,7 +4070,7 @@ static bool test_session_encryption_aes_128_gcm(struct torture_context *tctx, st
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -5531,7 +4116,7 @@ static bool test_session_encryption_aes_256_ccm(struct torture_context *tctx, st
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -5577,7 +4162,7 @@ static bool test_session_encryption_aes_256_gcm(struct torture_context *tctx, st
 			     "Can't test without SMB 3.1.1 support");
 	}
 
-	if (smb2cli_conn_server_signing_algo(transport0->conn) < SMB2_SIGNING_AES128_GMAC) {
+	if (!test_session_signing_negotiation_supported(tctx, transport0)) {
 		torture_skip(tctx,
 			     "Can't test without SMB 3.1.1 signing negotiation support");
 	}
@@ -6321,36 +4906,13 @@ struct torture_suite *torture_smb2_session_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "bind_negative_smb3encGtoCd", test_session_bind_negative_smb3encGtoCd);
 	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signCtoHs", test_session_bind_negative_smb3signCtoHs);
 	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signCtoHd", test_session_bind_negative_smb3signCtoHd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signCtoGs", test_session_bind_negative_smb3signCtoGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signCtoGd", test_session_bind_negative_smb3signCtoGd);
 	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signHtoCs", test_session_bind_negative_smb3signHtoCs);
 	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signHtoCd", test_session_bind_negative_smb3signHtoCd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signHtoGs", test_session_bind_negative_smb3signHtoGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signHtoGd", test_session_bind_negative_smb3signHtoGd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoCs", test_session_bind_negative_smb3signGtoCs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoCd", test_session_bind_negative_smb3signGtoCd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoHs", test_session_bind_negative_smb3signGtoHs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoHd", test_session_bind_negative_smb3signGtoHd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneGtoCs", test_session_bind_negative_smb3sneGtoCs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneGtoCd", test_session_bind_negative_smb3sneGtoCd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneGtoHs", test_session_bind_negative_smb3sneGtoHs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneGtoHd", test_session_bind_negative_smb3sneGtoHd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneCtoGs", test_session_bind_negative_smb3sneCtoGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneCtoGd", test_session_bind_negative_smb3sneCtoGd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneHtoGs", test_session_bind_negative_smb3sneHtoGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3sneHtoGd", test_session_bind_negative_smb3sneHtoGd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signC30toGs", test_session_bind_negative_smb3signC30toGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signC30toGd", test_session_bind_negative_smb3signC30toGd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signH2XtoGs", test_session_bind_negative_smb3signH2XtoGs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signH2XtoGd", test_session_bind_negative_smb3signH2XtoGd);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoC30s", test_session_bind_negative_smb3signGtoC30s);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoC30d", test_session_bind_negative_smb3signGtoC30d);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoH2Xs", test_session_bind_negative_smb3signGtoH2Xs);
-	torture_suite_add_1smb2_test(suite, "bind_negative_smb3signGtoH2Xd", test_session_bind_negative_smb3signGtoH2Xd);
 	torture_suite_add_1smb2_test(suite, "two_logoff", test_session_two_logoff);
 	torture_suite_add_1smb2_test(suite, "signing-hmac-sha-256", test_session_signing_hmac_sha_256);
 	torture_suite_add_1smb2_test(suite, "signing-aes-128-cmac", test_session_signing_aes_128_cmac);
-	torture_suite_add_1smb2_test(suite, "signing-aes-128-gmac", test_session_signing_aes_128_gmac);
+	torture_suite_add_1smb2_test(suite, "signing-aes-128-gmac-broken",
+				     test_session_signing_aes_128_gmac_broken);
 	torture_suite_add_1smb2_test(suite, "encryption-aes-128-ccm", test_session_encryption_aes_128_ccm);
 	torture_suite_add_1smb2_test(suite, "encryption-aes-128-gcm", test_session_encryption_aes_128_gcm);
 	torture_suite_add_1smb2_test(suite, "encryption-aes-256-ccm", test_session_encryption_aes_256_ccm);
