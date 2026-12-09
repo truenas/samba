@@ -1279,7 +1279,9 @@ bool is_visible_fsp(struct files_struct *fsp)
 		 * visible.
 		 */
 		int status_flags = fsp_get_status_flags(fsp);
-		if (status_flags & O_PATH) {
+		/* Only O_PATH opens a symlink, whoever can read it */
+		if ((status_flags & O_PATH) &&
+		    !S_ISLNK(fsp->fsp_name->st.st_ex_mode)) {
 			return false;
 		}
 	}

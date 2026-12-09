@@ -5174,6 +5174,12 @@ mkdir_first:
 	}
 
 	/*
+	 * If something with this name was deleted after the lookup, fsp
+	 * still has its pathref fd.
+	 */
+	fd_close(fsp);
+
+	/*
 	 * Make this a pathref fsp for now. open_directory() will reopen as a
 	 * full fsp.
 	 */
@@ -5345,6 +5351,8 @@ do_unlink:
 	DBG_NOTICE("%s: rollback and unlink '%s'\n",
 		   nt_errstr(status),
 		   tmp_dname);
+	/* open_directory() must not reopen the temporary directory */
+	fd_close(fsp);
 	ret = SMB_VFS_UNLINKAT(conn, dirfsp, tmp_atname, AT_REMOVEDIR);
 	if (ret == 0) {
 		DBG_NOTICE("SMB_VFS_UNLINKAT(%s): OK\n",

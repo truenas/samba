@@ -31,6 +31,7 @@
 #include "param/param.h"
 #include "auth/credentials/credentials.h"
 #include "../libcli/smb/smbXcli_base.h"
+#include "../libcli/smb/smb2_negotiate_context.h"
 #include "smb2_constants.h"
 
 struct smb2_connect_state {
@@ -158,6 +159,7 @@ static void smb2_connect_socket_done(struct composite_context *creq)
 		struct smb2_connect_state);
 	struct smbcli_socket *sock;
 	struct tevent_req *subreq;
+	struct smb2_negotiate_contexts *in_ctx = NULL;
 	NTSTATUS status;
 	uint32_t timeout_msec;
 	enum protocol_types min_protocol;
@@ -178,12 +180,28 @@ static void smb2_connect_socket_done(struct composite_context *creq)
 		min_protocol = PROTOCOL_SMB2_02;
 	}
 
+	if (state->transport->options.request_posix) {
+		in_ctx = talloc_zero(state, struct smb2_negotiate_contexts);
+		if (tevent_req_nomem(in_ctx, req)) {
+			return;
+		}
+		status = smb2_negotiate_context_add(
+			in_ctx,
+			in_ctx,
+			SMB2_POSIX_EXTENSIONS_AVAILABLE,
+			(const uint8_t *)SMB2_CREATE_TAG_POSIX,
+			strlen(SMB2_CREATE_TAG_POSIX));
+		if (tevent_req_nterror(req, status)) {
+			return;
+		}
+	}
+
 	subreq = smbXcli_negprot_send(state, state->ev,
 				      state->transport->conn, timeout_msec,
 				      min_protocol,
 				      state->transport->options.max_protocol,
 				      state->transport->options.max_credits,
-				      NULL);
+				      in_ctx);
 	if (tevent_req_nomem(subreq, req)) {
 		return;
 	}

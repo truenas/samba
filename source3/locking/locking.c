@@ -897,10 +897,12 @@ void set_delete_on_close_lck(files_struct *fsp,
 			}
 
 			TALLOC_FREE(dt->delete_nt_token);
-			dt->delete_nt_token = security_token_duplicate(dt, nt_tok);
+			dt->delete_nt_token = security_token_duplicate(
+				d->delete_tokens, nt_tok);
 			SMB_ASSERT(dt->delete_nt_token != NULL);
 			TALLOC_FREE(dt->delete_token);
-			dt->delete_token = copy_unix_token(dt, tok);
+			dt->delete_token = copy_unix_token(d->delete_tokens,
+							   tok);
 			SMB_ASSERT(dt->delete_token != NULL);
 
 			return;
