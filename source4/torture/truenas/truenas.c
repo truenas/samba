@@ -3178,6 +3178,9 @@ NTSTATUS torture_truenas_init(TALLOC_CTX *ctx)
 	/* Kerberos session subtests (truenas_session.c) */
 	torture_truenas_session_suite(suite);
 
+	/* SMB3 POSIX extensions subtests (truenas_posix.c) */
+	torture_truenas_posix_suite(suite);
+
 	suite->description = talloc_strdup(suite,
 		"TrueNAS VFS stack tests (zfs_core, truenas_streams_xattr, "
 		"shadow_copy_zfs, ixnas, truenas_audit)");

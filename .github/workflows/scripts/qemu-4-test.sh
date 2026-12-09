@@ -387,6 +387,26 @@ cat > /etc/smb4.conf <<CONF
     nfs4:mode = simple
     nfs4:acedup = merge
 
+[zposix]
+    # A Multi-Protocol share as middleware writes it: the stack of the
+    # default purpose with the SMB3 POSIX extensions, for truenas.posix.
+    # smbtorture makes symlinks and special files below the path, which
+    # it gets as torture:posix_path.
+    path = /tank/acl
+    read only = no
+    vfs objects = fruit truenas_streams_xattr shadow_copy_zfs ixnas zfs_core io_uring
+    smbd max xattr size = 2097152
+    ea support = no
+    posix locking = no
+    oplocks = no
+    level2 oplocks = no
+    smb3 unix extensions = yes
+    fruit:metadata = stream
+    fruit:resource = stream
+    fruit:convert_adouble = no
+    nfs4:mode = simple
+    nfs4:acedup = merge
+
 [zfruit]
     # Stream-backed metadata and resource forks, in middleware's object
     # order, for truenas.fruit.
@@ -985,6 +1005,27 @@ for share in zacl zkdos; do
     tail -80 /var/log/samba4/smbd.log; exit 1
   fi
 done
+
+echo "=========================================="
+echo "SMB3 POSIX extensions (truenas.posix)"
+echo "=========================================="
+# smbtorture makes the symlinks and special files on the server, below the
+# path of [zposix]. The listing of a symlink aborted smbd (NAS-145702).
+POSIX_TESTS=""
+for t in symlink_listing symlink_getinfo special_files other_levels \
+         overflow reparse_attr symlink_ops symlink_escape \
+         symlink_times_escape \
+         fifo_open deleted_open delete_links mkdir_race create_modes \
+         stress; do
+  POSIX_TESTS="$POSIX_TESTS truenas.posix.$t"
+done
+# shellcheck disable=SC2086 # one argument per test
+if tn_torture //127.0.0.1/zposix -U 'smbtest%testpass123' \
+     --option=torture:posix_path=/tank/acl $POSIX_TESTS; then
+  echo "truenas.posix suite PASSED"
+else
+  echo "ERROR: truenas.posix suite FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
 
 echo "=========================================="
 echo "vfs_worm (truenas.worm)"
