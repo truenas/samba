@@ -476,11 +476,23 @@ enum smb_encryption_setting smb_encryption_setting_translate(const char *str)
 }
 
 static const struct enum_list enum_smb3_signing_algorithms[] = {
-	{SMB2_SIGNING_AES128_GMAC, "AES-128-GMAC"},
 	{SMB2_SIGNING_AES128_CMAC, "AES-128-CMAC"},
 	{SMB2_SIGNING_HMAC_SHA256, "HMAC-SHA256"},
 	{-1, NULL}
 };
+
+bool smb3_signing_algorithm_name_valid(const char *name)
+{
+	size_t i;
+
+	for (i = 0; enum_smb3_signing_algorithms[i].name != NULL; i++) {
+		if (strequal(enum_smb3_signing_algorithms[i].name, name)) {
+			return true;
+		}
+	}
+
+	return false;
+}
 
 const char *smb3_signing_algorithm_name(uint16_t algo)
 {
@@ -504,6 +516,19 @@ static const struct enum_list enum_smb3_encryption_algorithms[] = {
 	{SMB2_ENCRYPTION_AES256_CCM, "AES-256-CCM"},
 	{-1, NULL}
 };
+
+bool smb3_encryption_algorithm_name_valid(const char *name)
+{
+	size_t i;
+
+	for (i = 0; enum_smb3_encryption_algorithms[i].name != NULL; i++) {
+		if (strequal(enum_smb3_encryption_algorithms[i].name, name)) {
+			return true;
+		}
+	}
+
+	return false;
+}
 
 const char *smb3_encryption_algorithm_name(uint16_t algo)
 {
@@ -577,7 +602,7 @@ struct smb311_capabilities smb311_capabilities_parse(const char *role,
 
 		v32 = parse_enum_val(enum_smb3_signing_algorithms,
 				     sign_param, algoname);
-		if (v32 == INT32_MAX) {
+		if (v32 == INT32_MIN) {
 			continue;
 		}
 		algo = v32;
@@ -616,7 +641,7 @@ struct smb311_capabilities smb311_capabilities_parse(const char *role,
 
 		v32 = parse_enum_val(enum_smb3_encryption_algorithms,
 				     enc_param, algoname);
-		if (v32 == INT32_MAX) {
+		if (v32 == INT32_MIN) {
 			continue;
 		}
 		algo = v32;

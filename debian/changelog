@@ -1,3 +1,11 @@
+samba (2:4.22.11+ix-0) unstable; urgency=medium
+
+  * Update to samba 4.22.11
+  * Add fixes for CVE-2026-120972 and CVE-2026-126983
+
+ -- Andrew Walker <awalker@ixsystems.com>  Thu, 10 Dec 2026 17:00:00 +0000
+
+
 samba (2:4.22.10+ix-1) unstable; urgency=medium
 
  * Address NAS-143027 
