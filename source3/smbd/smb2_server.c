@@ -4938,6 +4938,17 @@ NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn)
 		return NT_STATUS_OK;
 	}
 
+	if (xconn->smb2.negprot_mc_pending) {
+		/*
+		 * smb2srv_client_mc_negprot_send() may pass the socket to
+		 * the process that owns the client. The next request is for
+		 * that process, so neither smbd nor a reactor reads it. If
+		 * that process goes away before it takes the socket, we
+		 * answer the negprot ourselves and read again.
+		 */
+		return NT_STATUS_OK;
+	}
+
 	if (state->req != NULL) {
 		/*
 		 * if there is already a tstream_readv_pdu
@@ -4953,11 +4964,9 @@ NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn)
 
 	/*
 	 * The reactor adopts the socket only between PDUs, when the send
-	 * queue is empty. It does not adopt it while a multichannel negprot
-	 * can pass the socket to another process.
+	 * queue is empty.
 	 */
 	if (smbd_smb2_ros_wanted(xconn) &&
-	    !xconn->smb2.negprot_mc_pending &&
 	    xconn->smb2.send_queue == NULL)
 	{
 		NTSTATUS status = smbd_smb2_ros_adopt(xconn);
