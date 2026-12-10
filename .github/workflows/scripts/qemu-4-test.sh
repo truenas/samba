@@ -1463,6 +1463,8 @@ smb2_suite() {
 set +e
 for s in $SMB2_SUITES; do smb2_suite zvanilla "$s"; done
 for s in $SMB2_STACK_SUITES; do smb2_suite smb3_posix_share "$s"; done
+# This one needs leases, which [smb3_posix_share] does not grant.
+smb2_suite zmsfsa smb2.durable-open.open2-lease-breaking
 set -e
 if [ "$smb2_fail" -ne 0 ]; then
   echo "ERROR: $smb2_fail upstream smb2 suite(s) failed"; exit 1

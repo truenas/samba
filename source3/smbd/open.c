@@ -2712,7 +2712,7 @@ static bool delay_for_oplock_fn(
 		  (unsigned)state->will_overwrite);
 
 	if ((e_lease_type & ~break_to) == 0) {
-		if (lease_is_breaking) {
+		if (lease_is_breaking && !share_entry_stale_pid(e)) {
 			state->delay = true;
 		}
 		return false;
