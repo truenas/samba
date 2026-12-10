@@ -568,6 +568,7 @@ static int smbXsrv_open_destructor(struct smbXsrv_open *op)
 NTSTATUS smbXsrv_open_create(struct smbXsrv_connection *conn,
 			     struct smbXsrv_session *session,
 			     struct smbXsrv_tcon *tcon,
+			     const struct GUID *create_guid,
 			     NTTIME now,
 			     bool no_global_record,
 			     struct smbXsrv_open **_open)
@@ -641,6 +642,9 @@ NTSTATUS smbXsrv_open_create(struct smbXsrv_connection *conn,
 	global->tcon_global_id = tcon->global->tcon_global_id;
 	if (conn->protocol >= PROTOCOL_SMB2_10) {
 		global->client_guid = conn->smb2.client.guid;
+	}
+	if (create_guid != NULL) {
+		global->create_guid = *create_guid;
 	}
 
 	if (no_global_record && !lp_clustering()) {
@@ -724,7 +728,7 @@ static TDB_DATA smbXsrv_open_replay_cache_key(
 	return make_tdb_data(blob.data, blob.length);
 }
 
-static NTSTATUS smbXsrv_open_set_replay_cache(struct smbXsrv_open *op)
+NTSTATUS smbXsrv_open_set_replay_cache(struct smbXsrv_open *op)
 {
 	struct GUID_txt_buf buf;
 	struct db_context *db = op->table->global.db_ctx;
@@ -734,7 +738,11 @@ static NTSTATUS smbXsrv_open_set_replay_cache(struct smbXsrv_open *op)
 	TDB_DATA key;
 	TDB_DATA val;
 
-	if (!(op->flags & SMBXSRV_OPEN_NEED_REPLAY_CACHE)) {
+	/*
+	 * The create GUID is the key of the replay-cache, an open that
+	 * has one needs a replay-cache entry.
+	 */
+	if (GUID_all_zero(&op->global->create_guid)) {
 		return NT_STATUS_OK;
 	}
 
@@ -756,10 +764,47 @@ static NTSTATUS smbXsrv_open_set_replay_cache(struct smbXsrv_open *op)
 
 	if (NT_STATUS_IS_OK(status)) {
 		op->flags |= SMBXSRV_OPEN_HAVE_REPLAY_CACHE;
-		op->flags &= ~SMBXSRV_OPEN_NEED_REPLAY_CACHE;
 	}
 
 	return status;
+}
+
+/*
+ * A reconnected open comes back without SMBXSRV_OPEN_HAVE_REPLAY_CACHE. Set it
+ * if the replay-cache record still points at the open, so the record is removed
+ * when the open is closed, and not if it holds something else, eg a replay in
+ * progress. Don't create a missing record, it is removed when the client uses
+ * the handle, which shows the client got the create response.
+ */
+static void smbXsrv_open_note_replay_cache(struct smbXsrv_open *op)
+{
+	struct db_context *db = op->table->global.db_ctx;
+	struct smbXsrv_open_replay_cache_key_buf key_buf;
+	struct smbXsrv_open_global_key_buf id_buf;
+	TDB_DATA key;
+	TDB_DATA id;
+	TDB_DATA val;
+	NTSTATUS status;
+
+	if (GUID_all_zero(&op->global->create_guid)) {
+		return;
+	}
+
+	key = smbXsrv_open_replay_cache_key(&op->global->client_guid,
+					    &op->global->create_guid,
+					    &key_buf);
+	id = smbXsrv_open_global_id_to_key(op->global->open_global_id,
+					   &id_buf);
+
+	status = dbwrap_fetch(db, talloc_tos(), key, &val);
+	if (!NT_STATUS_IS_OK(status)) {
+		return;
+	}
+
+	if (tdb_data_equal(val, id)) {
+		op->flags |= SMBXSRV_OPEN_HAVE_REPLAY_CACHE;
+	}
+	TALLOC_FREE(val.dptr);
 }
 
 NTSTATUS smbXsrv_open_purge_replay_cache(struct smbXsrv_client *client,
@@ -794,11 +839,7 @@ static NTSTATUS smbXsrv_open_clear_replay_cache(struct smbXsrv_open *op)
 	struct db_context *db;
 	NTSTATUS status;
 
-	if (op->table == NULL) {
-		return NT_STATUS_OK;
-	}
-
-	db = op->table->global.db_ctx;
+	db = smbXsrv_open_global_db_ctx;
 
 	if (!(op->flags & SMBXSRV_OPEN_HAVE_REPLAY_CACHE)) {
 		return NT_STATUS_OK;
@@ -852,7 +893,7 @@ NTSTATUS smbXsrv_open_update(struct smbXsrv_open *op)
 	if (op->global->open_global_id & SMBXSRV_OPEN_GLOBAL_ID_NO_RECORD) {
 		/* No global record, see smbXsrv_open_create() */
 		if (op->global->durable ||
-		    (op->flags & SMBXSRV_OPEN_NEED_REPLAY_CACHE)) {
+		    !GUID_all_zero(&op->global->create_guid)) {
 			return NT_STATUS_INTERNAL_ERROR;
 		}
 		return NT_STATUS_OK;
@@ -873,13 +914,6 @@ NTSTATUS smbXsrv_open_update(struct smbXsrv_open *op)
 			    op->global->open_global_id,
 			    nt_errstr(state.status));
 		return state.status;
-	}
-
-	status = smbXsrv_open_set_replay_cache(op);
-	if (!NT_STATUS_IS_OK(status)) {
-		DBG_ERR("smbXsrv_open_set_replay_cache failed: %s\n",
-			nt_errstr(status));
-		return status;
 	}
 
 	if (CHECK_DEBUGLVL(10)) {
@@ -1144,8 +1178,9 @@ NTSTATUS smb2srv_open_lookup(struct smbXsrv_connection *conn,
  * With STATUS_FWP_RESERVED the caller should continue the normal
  * open processing:
  * - On success:
- *   - smbXsrv_open_update()/smbXsrv_open_set_replay_cache()
- *     will update the record with a valid open_persistent_id.
+ *   - smbXsrv_open_set_replay_cache(), called by
+ *     smbd_smb2_create_after_exec(), will update the record with a
+ *     valid open_persistent_id.
  * - On failure:
  *   - smbXsrv_open_purge_replay_cache() should cleanup
  *     the reservation.
@@ -1463,6 +1498,8 @@ NTSTATUS smb2srv_open_recreate(struct smbXsrv_connection *conn,
 
 	state.op->session = session;
 	state.op->tcon = tcon;
+
+	smbXsrv_open_note_replay_cache(state.op);
 
 	talloc_set_destructor(state.op, smbXsrv_open_destructor);
 

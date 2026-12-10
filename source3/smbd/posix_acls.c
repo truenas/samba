@@ -431,12 +431,13 @@ static bool get_pai_owner_type(struct pai_entry *paie, const char *entry_offset)
 ************************************************************************/
 
 static const char *create_pai_v1_entries(struct pai_val *paiv,
+				unsigned int num_entries,
 				const char *entry_offset,
 				bool def_entry)
 {
 	unsigned int i;
 
-	for (i = 0; i < paiv->num_entries; i++) {
+	for (i = 0; i < num_entries; i++) {
 		struct pai_entry *paie = talloc(talloc_tos(), struct pai_entry);
 		if (!paie) {
 			return NULL;
@@ -482,8 +483,8 @@ static struct pai_val *create_pai_val_v1(const char *buf, size_t size)
 				   ? SEC_DESC_DACL_PROTECTED
 				   : 0,
 
-		.num_entries = PULL_LE_U32(buf, PAI_V1_NUM_ENTRIES_OFFSET),
-		.num_def_entries = PULL_LE_U32(
+		.num_entries = PULL_LE_U16(buf, PAI_V1_NUM_ENTRIES_OFFSET),
+		.num_def_entries = PULL_LE_U16(
 			buf, PAI_V1_NUM_DEFAULT_ENTRIES_OFFSET),
 	};
 
@@ -493,12 +494,18 @@ static struct pai_val *create_pai_val_v1(const char *buf, size_t size)
 		  paiv->num_entries,
 		  paiv->num_def_entries);
 
-	entry_offset = create_pai_v1_entries(paiv, entry_offset, false);
+	entry_offset = create_pai_v1_entries(paiv,
+					     paiv->num_entries,
+					     entry_offset,
+					     false);
 	if (entry_offset == NULL) {
 		free_inherited_info(paiv);
 		return NULL;
 	}
-	entry_offset = create_pai_v1_entries(paiv, entry_offset, true);
+	entry_offset = create_pai_v1_entries(paiv,
+					     paiv->num_def_entries,
+					     entry_offset,
+					     true);
 	if (entry_offset == NULL) {
 		free_inherited_info(paiv);
 		return NULL;
@@ -2421,7 +2428,7 @@ static bool unpack_canon_ace(files_struct *fsp,
 
 	if(security_info_sent == 0) {
 		DEBUG(0,("unpack_canon_ace: no security info sent !\n"));
-		return False;
+		return True;
 	}
 
 	/*
@@ -3691,17 +3698,16 @@ NTSTATUS set_nt_acl(files_struct *fsp, uint32_t security_info_sent, const struct
 	acl_perms = unpack_canon_ace(fsp, &fsp->fsp_name->st, &file_owner_sid,
 				     &file_grp_sid, &file_ace_list,
 				     &dir_ace_list, security_info_sent, psd);
-
-	/* Ignore W2K traverse DACL set. */
-	if (!file_ace_list && !dir_ace_list) {
-		return NT_STATUS_OK;
-	}
-
 	if (!acl_perms) {
 		DEBUG(3,("set_nt_acl: cannot set permissions\n"));
 		free_canon_ace_list(file_ace_list);
 		free_canon_ace_list(dir_ace_list);
 		return NT_STATUS_ACCESS_DENIED;
+	}
+
+	/* Ignore W2K traverse DACL set. */
+	if (!file_ace_list && !dir_ace_list) {
+		return NT_STATUS_OK;
 	}
 
 	/*

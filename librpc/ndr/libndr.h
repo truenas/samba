@@ -651,6 +651,9 @@ enum ndr_err_code ndr_pull_setup_relative_base_offset1(struct ndr_pull *ndr, con
 enum ndr_err_code ndr_pull_setup_relative_base_offset2(struct ndr_pull *ndr, const void *p);
 enum ndr_err_code ndr_pull_relative_ptr1(struct ndr_pull *ndr, const void *p, uint32_t rel_offset);
 enum ndr_err_code ndr_pull_relative_ptr2(struct ndr_pull *ndr, const void *p);
+enum ndr_err_code ndr_pull_relative_ptr2_end(struct ndr_pull *ndr,
+					     uint32_t save_offset,
+					     uint32_t referent_offset);
 enum ndr_err_code ndr_pull_relative_ptr_short(struct ndr_pull *ndr, uint16_t *v);
 size_t ndr_align_size(uint32_t offset, size_t n);
 struct ndr_pull *ndr_pull_init_blob(const DATA_BLOB *blob, TALLOC_CTX *mem_ctx);
@@ -954,6 +957,24 @@ _PUBLIC_ enum ndr_err_code ndr_pull_timeval(struct ndr_pull *ndr,
 					    struct timeval *t);
 _PUBLIC_ void ndr_print_timeval(struct ndr_print *ndr, const char *name,
 				const struct timeval *t);
+
+_PUBLIC_ enum ndr_err_code ndr_push_timespec_legacy(struct ndr_push *ndr,
+						    ndr_flags_type ndr_flags,
+						    const struct timespec *t);
+_PUBLIC_ enum ndr_err_code ndr_pull_timespec_legacy(struct ndr_pull *ndr,
+						    ndr_flags_type ndr_flags,
+						    struct timespec *t);
+_PUBLIC_ void ndr_print_timespec_legacy(struct ndr_print *ndr, const char *name,
+					const struct timespec *t);
+
+_PUBLIC_ enum ndr_err_code ndr_push_timeval_legacy(struct ndr_push *ndr,
+						   ndr_flags_type ndr_flags,
+						   const struct timeval *t);
+_PUBLIC_ enum ndr_err_code ndr_pull_timeval_legacy(struct ndr_pull *ndr,
+						   ndr_flags_type ndr_flags,
+						   struct timeval *t);
+_PUBLIC_ void ndr_print_timeval_legacy(struct ndr_print *ndr, const char *name,
+				       const struct timeval *t);
 
 _PUBLIC_ void ndr_print_libndr_flags(struct ndr_print *ndr, const char *name,
 				       libndr_flags flags);
