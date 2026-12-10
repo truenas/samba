@@ -1257,6 +1257,13 @@ static NTSTATUS smbXsrv_connection_get_rto_usecs(struct smbXsrv_connection *xcon
 	uint32_t rto_usecs = 1000000;
 
 #ifdef __HAVE_TCP_INFO_RTO
+	/*
+	 * TCP_INFO is only available for TCP, a QUIC
+	 * socket fails it with ENOPROTOOPT, so QUIC
+	 * uses the default above.
+	 */
+	if (xconn->transport.type == SMB_TRANSPORT_TYPE_TCP ||
+	    xconn->transport.type == SMB_TRANSPORT_TYPE_NBT)
 	{
 		struct tcp_info info;
 		socklen_t ilen = sizeof(info);
@@ -2659,6 +2666,18 @@ static NTSTATUS smbd_smb2_request_check_session(struct smbd_smb2_request *req)
 	if (NT_STATUS_EQUAL(status, NT_STATUS_USER_SESSION_DELETED)) {
 		switch (in_opcode) {
 		case SMB2_OP_SESSSETUP:
+			if (smb2srv_session_is_local(req->xconn->client,
+						     in_session_id))
+			{
+				/*
+				 * The session belongs to us, but it's
+				 * already being shut down, so the
+				 * record in the global database is
+				 * only waiting for pending requests
+				 * and we should not fallback to it.
+				 */
+				break;
+			}
 			status = smb2srv_session_lookup_global(req->xconn->client,
 							       in_session_id,
 							       req,
@@ -3802,8 +3821,7 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 	}
 
 	if ((req->current_idx > SMBD_SMB2_NUM_IOV_PER_REQ) &&
-	    (smb2_signing_key_valid(req->last_sign_key)) &&
-	    (firsttf->iov_len == 0))
+	    smb2_signing_key_valid(req->last_sign_key))
 	{
 		int last_idx = req->current_idx - SMBD_SMB2_NUM_IOV_PER_REQ;
 		struct iovec *lasthdr = SMBD_SMB2_IDX_HDR_IOV(req,out,last_idx);
@@ -3845,7 +3863,7 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 			return NT_STATUS_NO_MEMORY;
 		}
 
-		if (req->do_signing && firsttf->iov_len == 0) {
+		if (req->do_signing) {
 			struct smbXsrv_session *x = req->session;
 			struct smb2_signing_key *signing_key =
 				smbd_smb2_signing_key(x, xconn, NULL);
@@ -3893,15 +3911,13 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 
 	/*
 	 * now check if we need to sign the current response
+	 *
+	 * This may even happen within a encrypted response, but it's
+	 * not the default, as we check req->was_encrypted and then
+	 * don't set req->do_signing. But other code can later force
+	 * req->do_signing, e.g. the session reauth code.
 	 */
-	if (firsttf->iov_len == SMB2_TF_HDR_SIZE) {
-		status = smb2_signing_encrypt_pdu(req->first_enc_key,
-					firsttf,
-					req->out.vector_count - first_idx);
-		if (!NT_STATUS_IS_OK(status)) {
-			return status;
-		}
-	} else if (req->do_signing) {
+	if (req->do_signing) {
 		struct smbXsrv_session *x = req->session;
 		struct smb2_signing_key *signing_key =
 			smbd_smb2_signing_key(x, xconn, NULL);
@@ -3909,6 +3925,20 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 		status = smb2_signing_sign_pdu(signing_key,
 					       outhdr,
 					       SMBD_SMB2_NUM_IOV_PER_REQ - 1);
+		if (!NT_STATUS_IS_OK(status)) {
+			return status;
+		}
+	}
+
+	/*
+	 * Finally encrypt the whole response, which might be multiple
+	 * compound responses at the core SMB2 layer, with the
+	 * encryption key of the first response in the compound chain.
+	 */
+	if (firsttf->iov_len == SMB2_TF_HDR_SIZE) {
+		status = smb2_signing_encrypt_pdu(req->first_enc_key,
+					firsttf,
+					req->out.vector_count - first_idx);
 		if (!NT_STATUS_IS_OK(status)) {
 			return status;
 		}

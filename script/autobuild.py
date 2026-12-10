@@ -73,6 +73,14 @@ parser.add_option("--tail", help="show output while running", default=False, act
 parser.add_option("--keeplogs", help="keep logs", default=False, action="store_true")
 parser.add_option("--nocleanup", help="don't remove test tree", default=False, action="store_true")
 parser.add_option("--skip-dependencies", help="skip to run task dependency tasks", default=False, action="store_true")
+parser.add_option("--keep-going", help="don't stop the other tasks if a task fails",
+                  default=False, action="store_true")
+parser.add_option("--retry-failed", help="restart a failed task up to N times (default 0)",
+                  type='int', default=0)
+parser.add_option("--resume",
+                  help="continue a previous --nocleanup run in --full-testbase, "
+                       "only run the tasks which didn't pass there",
+                  default=False, action="store_true")
 parser.add_option("--testbase", help="base directory to run tests in (default %s)" % def_testbase,
                   default=def_testbase)
 parser.add_option("--full-testbase", help="full base directory to run tests in (default %s/b$PID)" % def_testbase,
@@ -117,6 +125,12 @@ parser.add_option("--enable-coverage", dest='enable_coverage',
 if options.retry:
     if options.rebase is None:
         raise Exception('You can only use --retry if you also rebase')
+
+if options.resume:
+    if options.full_testbase is None:
+        raise Exception('You can only use --resume with --full-testbase')
+    if options.rebase is not None:
+        raise Exception('You can not use --resume together with --rebase')
 
 if options.verbose:
     logger.setLevel(logging.DEBUG)
@@ -1353,16 +1367,25 @@ class builder(object):
             self.git_clone_required = bool(definition["git-clone-required"])
         self.proc = None
         self.done = False
+        self.failed = False
+        self.keep_tree = False
+        self.attempt = 1
         self.next = 0
         self.stdout_path = "%s/%s.stdout" % (gitroot, self.tag)
         self.stderr_path = "%s/%s.stderr" % (gitroot, self.tag)
         do_debug("stdout for %s in %s" % (self.name, self.stdout_path))
         do_debug("stderr for %s in %s" % (self.name, self.stderr_path))
-        run_cmd("rm -f %s %s" % (self.stdout_path, self.stderr_path))
-        self.stdout = open(self.stdout_path, 'w')
-        self.stderr = open(self.stderr_path, 'w')
+        if options.resume:
+            # keep the logs of the previous run
+            mode = 'a'
+        else:
+            run_cmd("rm -f %s %s" % (self.stdout_path, self.stderr_path))
+            mode = 'w'
+        self.stdout = open(self.stdout_path, mode)
+        self.stderr = open(self.stderr_path, mode)
         self.stdin  = open("/dev/null", 'r')
         self.builder_dir = "%s/%s" % (testbase, self.tag)
+        self.status_path = "%s/%s.autobuild-status" % (testbase, self.tag)
         self.test_source_dir = self.builder_dir
         self.cwd = "%s/%s" % (self.builder_dir, self.dir)
         self.selftest_prefix = "%s/bin/ab" % (self.cwd)
@@ -1378,6 +1401,44 @@ class builder(object):
         self.next = len(self.sequence)
         self.done = True
 
+    def write_status(self, status):
+        with open(self.status_path, 'w') as f:
+            f.write("%s\n" % status)
+
+    def read_status(self):
+        try:
+            with open(self.status_path, 'r') as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return None
+
+    def restart(self):
+        self.attempt += 1
+        do_print('%s: Restarting (attempt %u of %u)' % (
+                 self.name, self.attempt, options.retry_failed + 1))
+        run_cmd("killbysubdir %s > /dev/null 2>&1" % self.builder_dir, checkfail=False)
+        self.next = 0
+        self.start_next()
+
+    def mark_failed(self, status="failed"):
+        do_print('%s: Failed' % self.name)
+        self.failed = True
+        self.write_status(status)
+        consumers = self.consumers
+        self.consumers = []
+        for consumer in consumers:
+            do_print('%s: Skipping consumer %s' % (self.name, consumer.name))
+            consumer.producer = None
+            consumer.mark_failed(status="skipped")
+        if not options.nocleanup:
+            rmdir_force(self.builder_dir, re_raise=False)
+            rmdir_force(self.prefix, re_raise=False)
+        if self.producer is not None:
+            # keep the tree of the producer for --resume
+            self.producer.keep_tree = True
+            self.producer.consumers.remove(self)
+            self.producer.start_next()
+
     def add_consumer(self, consumer):
         do_debug("%s: add consumer: %s" % (self.name, consumer.name))
         consumer.producer = self
@@ -1385,12 +1446,22 @@ class builder(object):
         self.consumers.append(consumer)
 
     def start_next(self):
+        if self.proc is not None:
+            do_debug("%s: Already running" % self.name)
+            return
+
         if self.producer is not None:
             if not self.producer.done:
                 do_debug("%s: Waiting for producer: %s" % (self.name, self.producer.name))
                 return
 
         if self.next == 0:
+            if self.attempt > 1 or options.resume:
+                for f in [self.stdout, self.stderr]:
+                    f.write("\n###### autobuild: attempt %u%s ######\n\n" % (
+                            self.attempt, " (resumed)" if options.resume else ""))
+                    f.flush()
+            self.write_status("running")
             rmdir_force(self.builder_dir)
             rmdir_force(self.prefix)
             if self.producer is not None:
@@ -1404,7 +1475,8 @@ class builder(object):
             if not self.done:
                 do_print('%s: Completed OK' % self.name)
                 self.done = True
-            if not options.nocleanup and len(self.consumers) == 0:
+                self.write_status("ok")
+            if not options.nocleanup and not self.keep_tree and len(self.consumers) == 0:
                 do_print('%s: Cleaning up' % self.name)
                 rmdir_force(self.builder_dir)
                 rmdir_force(self.prefix)
@@ -1458,6 +1530,7 @@ class buildlist(object):
     def __init__(self, tasknames, rebase_url, rebase_branch="master"):
         self.tail_proc = None
         self.retry = None
+        self.aborted = False
         if not tasknames:
             if options.restrict_tests:
                 tasknames = ["samba-test-only"]
@@ -1514,6 +1587,16 @@ class buildlist(object):
                 if b.name in implicit_tasknames:
                     b.mark_existing()
 
+        if options.resume:
+            for b in self.tlist:
+                status = b.read_status()
+                if status == "ok":
+                    do_print('%s: Passed in the previous run' % b.name)
+                    b.mark_existing()
+                else:
+                    do_print('%s: Status %s in the previous run, running it again' % (
+                             b.name, status))
+
         for b in self.tlist:
             do_debug("b.name=%s" % b.name)
             if "dependency" not in b.definition:
@@ -1523,6 +1606,24 @@ class buildlist(object):
             for p in self.tlist:
                 if p.name == depname:
                     p.add_consumer(b)
+
+        if options.resume:
+            # the consumers come after their producer in tlist
+            for b in reversed(self.tlist):
+                for c in b.consumers:
+                    if c.done:
+                        c.producer = None
+                b.consumers = [c for c in b.consumers if not c.done]
+                if not b.done:
+                    continue
+                if len(b.consumers) == 0:
+                    continue
+                if os.path.isdir(b.builder_dir):
+                    continue
+                do_print('%s: %s is missing, running it again' % (
+                         b.name, b.builder_dir))
+                b.next = 0
+                b.done = False
 
     def kill_kids(self):
         if self.tail_proc is not None:
@@ -1563,6 +1664,7 @@ class buildlist(object):
             time.sleep(0.1)
 
     def run(self):
+        failures = []
         for b in self.tlist:
             b.start_next()
         if options.retry:
@@ -1576,11 +1678,42 @@ class buildlist(object):
             if b is None:
                 break
             if os.WIFSIGNALED(b.status) or os.WEXITSTATUS(b.status) != 0:
-                self.kill_kids()
-                return (b.status, b.name, b.stage, b.tag, "%s: [%s] failed '%s' with status %d" % (b.name, b.stage, b.cmd, b.status))
+                errstr = "%s: [%s] failed '%s' with status %d" % (b.name, b.stage, b.cmd, b.status)
+                do_print(errstr)
+                # Only failing tests may be flapping, everything
+                # else (configure, make, install, check-clean-tree, ...)
+                # needs a fix and fails the whole autobuild.
+                is_test = "test" in b.stage
+                if is_test and b.attempt <= options.retry_failed:
+                    b.restart()
+                    continue
+                if not options.keep_going or not is_test:
+                    self.kill_kids()
+                    self.aborted = True
+                    if len(failures) > 0:
+                        errstr += "\n   " + "\n   ".join([f[4] for f in failures])
+                    return (b.status, b.name, b.stage, b.tag, errstr)
+                failures.append((b.status, b.name, b.stage, b.tag, errstr))
+                b.mark_failed()
+                continue
             b.start_next()
         self.kill_kids()
-        return (0, None, None, None, "All OK")
+        retried = ["%s (%u attempts)" % (b.name, b.attempt)
+                   for b in self.tlist if b.attempt > 1 and not b.failed]
+        ok = "All OK"
+        if len(retried) > 0:
+            ok += ", passed after a retry: %s" % ", ".join(retried)
+        if len(failures) > 0:
+            skipped = [b.name for b in self.tlist
+                       if b.failed and b.name not in [f[1] for f in failures]]
+            (status, name, stage, tag, errstr) = failures[0]
+            errstr = "\n   ".join([f[4] for f in failures])
+            if len(skipped) > 0:
+                errstr += "\n   skipped: %s" % ", ".join(skipped)
+            if len(retried) > 0:
+                errstr += "\n   passed after a retry: %s" % ", ".join(retried)
+            return (status, name, stage, tag, errstr)
+        return (0, None, None, None, ok)
 
     def write_system_info(self, filename):
         with open(filename, 'w') as f:
@@ -1799,19 +1932,44 @@ The top commit for the tree that was built was:
     if add_log_tail and os.access(log_stdout, os.R_OK):
         f = open(log_stdout, 'r')
         lines = f.readlines()
-        log_tail = "".join(lines[-50:])
         num_lines = len(lines)
-        log_stderr = "%s/%s.stderr" % (gitroot, failed_tag)
-        if num_lines < 50 and os.access(log_stderr, os.R_OK):
-            # Also include stderr (compile failures) if < 50 lines of stdout
-            f = open(log_stderr, 'r')
-            log_tail += "".join(f.readlines()[-(50 - num_lines):])
-
+        num_tail = 50
+        if num_tail > num_lines:
+            num_tail = num_lines
+        log_tail = "".join(lines[-num_tail:])
         text += '''
-The last 50 lines of log messages:
+The last %s lines of %s.stdout:
 
 %s
-    ''' % log_tail
+    ''' % (num_tail, failed_tag, log_tail)
+        log_stderr = "%s/%s.stderr" % (gitroot, failed_tag)
+        if os.access(log_stderr, os.R_OK):
+            # Also include stderr (compile failures) if < 50 lines of stdout
+            f = open(log_stderr, 'r')
+            lines = f.readlines()
+            num_lines = len(lines)
+            num_tail = 0
+            for i in range(num_lines):
+                if lines[i].find('INTERNAL ERROR') != -1:
+                    num_tail = num_lines - i
+                    break
+                if lines[i].find('PANIC') != -1:
+                    num_tail = num_lines - i
+                    break
+                if lines[i].find('BACKTRACE') != -1:
+                    num_tail = num_lines - i
+                    break
+            if num_tail < 50:
+                num_tail = 50
+            if num_tail > num_lines:
+                num_tail = num_lines
+            log_tail = "".join(lines[-num_tail:])
+
+            text += '''
+The last %u lines of %s.stderr:
+
+%s
+    ''' % (num_tail, failed_tag, log_tail)
         f.close()
 
     logs = os.path.join(gitroot, 'logs.tar.gz')
@@ -1820,7 +1978,7 @@ The last 50 lines of log messages:
                text, logs)
 
 
-def email_success(elapsed_time, log_base=None):
+def email_success(elapsed_time, log_base=None, errstr=None):
     '''send an email to options.email about a successful build'''
     if log_base is None:
         log_base = gitroot
@@ -1830,6 +1988,12 @@ Dear Developer,
 Your autobuild on %s has succeeded after %.1f minutes.
 
 ''' % (platform.node(), elapsed_time / 60.)
+
+    if errstr is not None and errstr != "All OK":
+        text += '''
+%s
+
+''' % errstr
 
     if options.restrict_tests:
         text += """
@@ -1859,7 +2023,7 @@ The top commit for the tree that was built was:
 top_commit_msg = run_cmd("git log -1", dir=gitroot, output=True)
 
 try:
-    if options.skip_dependencies:
+    if options.skip_dependencies or options.resume:
         run_cmd("stat %s" % testbase, dir=testbase, output=True)
     else:
         os.makedirs(testbase)
@@ -1887,8 +2051,13 @@ while True:
                                           ".directory-is-not-empty"), show=True)
         run_cmd("stat %s" % test_tmpdir, show=True)
         run_cmd("stat %s" % testbase, show=True)
-        if options.skip_dependencies:
+        if options.skip_dependencies or options.resume:
             run_cmd("stat %s" % test_master, dir=testbase, output=True)
+            old_head = run_cmd("git rev-parse HEAD", dir=test_master, output=True).strip()
+            new_head = run_cmd("git rev-parse HEAD", dir=gitroot, output=True).strip()
+            if old_head != new_head:
+                do_print("WARNING: %s is at %s, but %s is at %s" % (
+                         test_master, old_head, gitroot, new_head))
         else:
             run_cmd("git clone --recursive --shared %s %s" % (gitroot, test_master), show=True, dir=gitroot)
     except Exception:
@@ -1939,7 +2108,7 @@ if status == 0:
         blist.tarlogs("logs.tar.gz")
         do_print("Logs in logs.tar.gz")
     if options.always_email:
-        email_success(elapsed_time, log_base=options.log_base)
+        email_success(elapsed_time, log_base=options.log_base, errstr=errstr)
     blist.remove_logs()
     cleanup()
     do_print(errstr)
@@ -1970,6 +2139,10 @@ the autobuild has been abandoned. Please fix the error and resubmit.
 
 ''' % (options.branch, platform.node(), elapsed_minutes, failed_task, errstr))
 
+if options.keep_going and not blist.aborted and testbase in cleanup_list:
+    do_print("Keeping %s, use --resume --full-testbase=%s to rerun only "
+             "the tasks which didn't pass" % (testbase, testbase))
+    cleanup_list.remove(testbase)
 cleanup()
 do_print(errstr)
 do_print("Logs in logs.tar.gz")

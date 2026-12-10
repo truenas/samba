@@ -424,7 +424,8 @@ static int streams_xattr_get_ea_value_fsp(
 		return EACCES;
 	}
 
-	if (attr_size > (SIZE_MAX / config->max_extents)) {
+	if (config->max_extents > 0 &&
+	    attr_size > (SIZE_MAX / config->max_extents)) {
 		return EOVERFLOW;
 	}
 	max_stream_size = attr_size * config->max_extents;
@@ -1095,7 +1096,7 @@ static int streams_xattr_unlinkat(vfs_handle_struct *handle,
 
 	if (fsp == NULL) {
 		status = synthetic_pathref(talloc_tos(),
-					handle->conn->cwd_fsp,
+					dirfsp,
 					smb_fname->base_name,
 					NULL,
 					NULL,

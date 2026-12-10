@@ -157,7 +157,8 @@ NTSTATUS torture_smb2_init(TALLOC_CTX *ctx)
 	torture_suite_add_suite(suite, torture_smb2_create_init(suite));
 	torture_suite_add_suite(suite, torture_smb2_twrp_init(suite));
 	torture_suite_add_suite(suite, torture_smb2_fileid_init(suite));
-	torture_suite_add_suite(suite, torture_smb2_acls_init(suite));
+	torture_suite_add_suite(suite, torture_smb2_acls_with_sysacl_init(suite));
+	torture_suite_add_suite(suite, torture_smb2_acls_ignore_sysacl_init(suite));
 	torture_suite_add_suite(suite, torture_smb2_acls_non_canonical_init(suite));
 	torture_suite_add_suite(suite, torture_smb2_notify_init(suite));
 	torture_suite_add_suite(suite, torture_smb2_notify_inotify_init(suite));
@@ -218,6 +219,9 @@ NTSTATUS torture_smb2_init(TALLOC_CTX *ctx)
 	torture_suite_add_suite(suite, torture_smb2_max_allowed(suite));
 	torture_suite_add_1smb2_test(suite, "tcon", run_tcon_test);
 	torture_suite_add_1smb2_test(suite, "mkdir", torture_smb2_mkdir);
+	torture_suite_add_1smb2_test(suite,
+				    "mkdir-long-name",
+				    torture_smb2_mkdir_long_name);
 	torture_suite_add_suite(suite, torture_smb2_name_mangling_init(suite));
 
 	torture_suite_add_suite(suite, torture_smb2_charset(suite));
