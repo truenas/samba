@@ -3963,6 +3963,8 @@ static NTSTATUS smb_set_file_dosmode(connection_struct *conn,
 		return NT_STATUS_OK;
 	}
 	current_dosmode = fdos_mode(dos_fsp);
+	/* Only the FSCTLs change this one */
+	dosmode |= current_dosmode & FILE_ATTRIBUTE_REPARSE_POINT;
 	if (dosmode == current_dosmode) {
 		return NT_STATUS_OK;
 	}
@@ -4009,6 +4011,7 @@ static NTSTATUS smb_kernel_dosmode(struct files_struct *fsp,
 		dosmode &= ~FILE_ATTRIBUTE_DIRECTORY;
 	}
 	dosmode &= SAMBA_ATTRIBUTES_MASK;
+	dosmode |= dos_mode_from_zfsflags(st) & FILE_ATTRIBUTE_REPARSE_POINT;
 
 	flags = zfsflags_from_dos_mode(st, dosmode, &mask);
 	if ((st->st_ex_flags & mask) != flags) {

@@ -157,7 +157,12 @@ prepare() {
 	mkdir -p "$DIR/pending/sync"
 	find "$DIR/pending" -mindepth 1 -maxdepth 1 ! -name sync -exec rm -rf {} +
 	find "$DIR/pending/sync" -mindepth 1 -delete
-	head -c "$IO_SIZE" /dev/urandom > "$DIR/pending/read.dat"
+	# Write the file in one piece. ZFS keeps a block that it got in several
+	# writes in memory, even with primarycache=metadata, and zinject -a does
+	# not flush it. A READ that finds all blocks there needs no I/O and gets
+	# no interim response.
+	dd if=/dev/urandom of="$DIR/pending/read.dat" bs="$IO_SIZE" count=1 \
+		iflag=fullblock status=none
 	for f in write $(seq -f 'deep%g' 0 $((FILES - 1))); do
 		touch "$DIR/pending/sync/$f.dat"
 	done
@@ -168,11 +173,6 @@ prepare() {
 	sync -f "$DIR/pending/read.dat"
 	# The pool frees the dirty data of read.dat only when its txg syncs.
 	[ -z "$POOL" ] || zpool sync "$POOL"
-	# primarycache=metadata does not keep every data buffer out of the ARC.
-	# ZFS keeps a prefetched buffer until its next periodic eviction. In one
-	# run the READ of P3 ended within 500 microseconds, without an interim
-	# response. zinject -a flushes the ARC, so the READ goes to the pool.
-	[ -z "$POOL" ] || zinject -a
 }
 
 # smbtorture as the test user, on the share SHARE (default slow). A skipped
