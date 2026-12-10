@@ -992,7 +992,9 @@ static uint64_t zfs_core_fs_file_id(struct vfs_handle_struct *handle,
 	const struct zfs_dataset *ds = NULL;
 	const struct zfs_dataset_prop *props = NULL;
 
-	if (!(psbuf->st_ex_iflags & ST_EX_IFLAG_HAS_GEN) ||
+	/* smbd sets the inode of ".." in the share root to 0 to hide it */
+	if ((psbuf->st_ex_ino == 0) ||
+	    !(psbuf->st_ex_iflags & ST_EX_IFLAG_HAS_GEN) ||
 	    !zc_file_id_fits(psbuf->st_ex_ino)) {
 		return SMB_VFS_NEXT_FS_FILE_ID(handle, psbuf);
 	}

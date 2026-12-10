@@ -3180,6 +3180,9 @@ NTSTATUS torture_truenas_init(TALLOC_CTX *ctx)
 	/* MS-FSA tests of the Microsoft File Server suite (truenas_msfsa.c) */
 	torture_truenas_msfsa_suite(suite);
 
+	/* SMB3 POSIX extensions subtests (truenas_posix.c) */
+	torture_truenas_posix_suite(suite);
+
 	suite->description = talloc_strdup(suite,
 		"TrueNAS VFS stack tests (zfs_core, truenas_streams_xattr, "
 		"shadow_copy_zfs, ixnas, truenas_audit)");

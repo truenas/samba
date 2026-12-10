@@ -31,6 +31,7 @@
 #include "lib/param/param.h"
 #include "libcli/resolve/resolve.h"
 #include "auth/credentials/credentials.h"
+#include "lease_break_handler.h"
 
 #define CHECK_VAL(v, correct) \
 	torture_assert_u64_equal_goto(tctx, v, correct, ret, done, __location__)
@@ -2667,6 +2668,82 @@ static bool test_durable_open_open2_lease(struct torture_context *tctx,
 }
 
 /**
+ * Open with a RH lease, open in another tree, get the lease break and
+ * disconnect without an acknowledgment.
+ *
+ * Nobody can acknowledge the break now. The other open must not wait for it.
+ */
+static bool test_durable_open_open2_lease_breaking(
+	struct torture_context *tctx,
+	struct smb2_tree *tree1,
+	struct smb2_tree *tree2)
+{
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	struct smb2_create io1, io2;
+	struct smb2_lease ls;
+	struct smb2_request *req = NULL;
+	struct smb2_handle h2 = {{0}};
+	NTSTATUS status;
+	char fname[256];
+	bool ret = true;
+	uint64_t lease;
+	uint32_t caps;
+
+	caps = smb2cli_conn_server_capabilities(tree1->session->transport->conn);
+	if (!(caps & SMB2_CAP_LEASING)) {
+		torture_skip(tctx, "leases are not supported");
+	}
+
+	lease = random();
+	snprintf(fname, 256, "durable_open_open2_lease_breaking_%s.dat",
+		 generate_random_str(tctx, 8));
+
+	/* Clean slate */
+	smb2_util_unlink(tree1, fname);
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+	lease_break_info.lease_skip_ack = true;
+	tree1->session->transport->lease.handler = torture_lease_handler;
+	tree1->session->transport->lease.private_data = tree1;
+
+	/* Create with lease */
+	smb2_lease_create_share(&io1, &ls, false /* dir */, fname,
+				smb2_util_share_access(""),
+				lease,
+				smb2_util_lease_state("RH"));
+	io1.in.durable_open = true;
+
+	status = smb2_create(tree1, mem_ctx, &io1);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	CHECK_VAL(io1.out.durable_open, true);
+	CHECK_VAL(io1.out.lease_response.lease_state,
+		  smb2_util_lease_state("RH"));
+
+	/* Open the file in tree2 */
+	smb2_oplock_create(&io2, fname, SMB2_OPLOCK_LEVEL_NONE);
+	req = smb2_create_send(tree2, &io2);
+	torture_assert_goto(tctx, req != NULL, ret, done, "smb2_create_send");
+	CHECK_BREAK_INFO("RH", "R", lease);
+
+	/* Disconnect */
+	TALLOC_FREE(tree1);
+
+	status = smb2_create_recv(req, mem_ctx, &io2);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	h2 = io2.out.file.handle;
+	CHECK_CREATED(&io2, EXISTED, FILE_ATTRIBUTE_ARCHIVE);
+
+ done:
+	smb2_util_close(tree2, h2);
+	smb2_util_unlink(tree2, fname);
+	talloc_free(tree1);
+	talloc_free(tree2);
+	talloc_free(mem_ctx);
+
+	return ret;
+}
+
+/**
  * Open with a batch oplock, disconnect, open in another tree, reconnect.
  *
  * This test actually demonstrates a minimum level of respect for the durable
@@ -3137,6 +3214,8 @@ struct torture_suite *torture_smb2_durable_open_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "lock-noW-lease", test_durable_open_lock_noW_lease);
 	torture_suite_add_2smb2_test(suite, "open2-lease",
 				     test_durable_open_open2_lease);
+	torture_suite_add_2smb2_test(suite, "open2-lease-breaking",
+				     test_durable_open_open2_lease_breaking);
 	torture_suite_add_2smb2_test(suite, "open2-oplock",
 				     test_durable_open_open2_oplock);
 	torture_suite_add_1smb2_test(suite, "alloc-size",
