@@ -156,7 +156,12 @@ static NTSTATUS ixnas_fget_dos_attributes(struct vfs_handle_struct *handle,
 		return SMB_VFS_NEXT_FGET_DOS_ATTRIBUTES(handle, fsp, dosmode);
 	}
 
-	*dosmode = dos_mode_from_zfsflags(&fsp->fsp_name->st);
+	/*
+	 * Add to *dosmode like fget_ea_dos_attribute(): fdos_mode() passes
+	 * in FILE_ATTRIBUTE_REPARSE_POINT for a symlink, which has no ZFS
+	 * flag, and smb3_file_posix_information_init() asserts it.
+	 */
+	*dosmode |= dos_mode_from_zfsflags(&fsp->fsp_name->st);
 	if (!config->dosattrib_create_time) {
 		return NT_STATUS_OK;
 	}
@@ -2015,9 +2020,10 @@ static int ixnas_openat(vfs_handle_struct *handle,
 	}
 
 	fd = SMB_VFS_NEXT_OPENAT(handle, dirfsp, smb_fname, fsp, &tmp_how);
-	if ((fd == -1) && (errno == EACCES)) {
+	if ((fd == -1) && ((errno == EACCES) || (errno == ELOOP))) {
 		// attempt to open pathref fd O_RDONLY failed
 		// this *should* be a relatively rare edge-case
+		// ELOOP is a symlink, which only O_PATH can open
 		return SMB_VFS_NEXT_OPENAT(handle,
 					   dirfsp,
 					   smb_fname,

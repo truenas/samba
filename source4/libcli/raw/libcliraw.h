@@ -103,6 +103,8 @@ struct smbcli_options {
 	unsigned int only_negprot;
 	struct smb_transports transports;
 	struct smb311_capabilities smb3_capabilities;
+	/* TrueNAS: offer the SMB3 POSIX extensions in the negotiate */
+	bool request_posix;
 };
 
 /* this is the context for the client transport layer */

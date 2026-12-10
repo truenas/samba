@@ -1273,7 +1273,11 @@ static void messaging_dgm_read_handler(struct tevent_context *ev,
 	msg.msg_flags |= MSG_CMSG_CLOEXEC;
 #endif
 
-	received = recvmsg(ctx->sock, &msg, 0);
+	/*
+	 * The socket can be in two event contexts, such as that of a wait
+	 * on a truenas_ros reactor thread. Both wake up for one message.
+	 */
+	received = recvmsg(ctx->sock, &msg, MSG_DONTWAIT);
 	if (received == -1) {
 		if ((errno == EAGAIN) ||
 		    (errno == EWOULDBLOCK) ||

@@ -1041,6 +1041,7 @@ static NTSTATUS reopen_from_fsp_namebased(struct files_struct *dirfsp,
 					  bool *p_file_created)
 {
 	NTSTATUS status;
+	mode_t mode;
 
 	status = fd_close(fsp);
 	if (!NT_STATUS_IS_OK(status)) {
@@ -1054,7 +1055,20 @@ static NTSTATUS reopen_from_fsp_namebased(struct files_struct *dirfsp,
 				fsp,
 				how,
 				p_file_created);
-	return status;
+	if (!NT_STATUS_IS_OK(status)) {
+		return status;
+	}
+
+	/*
+	 * As in reopen_from_fsp_pathref_based(), but for something that was
+	 * created after the lookup
+	 */
+	mode = fsp->fsp_name->st.st_ex_mode;
+	if (!(S_ISREG(mode) || S_ISDIR(mode))) {
+		fd_close(fsp);
+		return NT_STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+	}
+	return NT_STATUS_OK;
 }
 
 static bool fsp_is_automount_mountpoint(struct files_struct *fsp, int old_fd)
@@ -2698,7 +2712,7 @@ static bool delay_for_oplock_fn(
 		  (unsigned)state->will_overwrite);
 
 	if ((e_lease_type & ~break_to) == 0) {
-		if (lease_is_breaking) {
+		if (lease_is_breaking && !share_entry_stale_pid(e)) {
 			state->delay = true;
 		}
 		return false;
@@ -5205,6 +5219,12 @@ mkdir_first:
 	}
 
 	/*
+	 * If something with this name was deleted after the lookup, fsp
+	 * still has its pathref fd.
+	 */
+	fd_close(fsp);
+
+	/*
 	 * Make this a pathref fsp for now. open_directory() will reopen as a
 	 * full fsp.
 	 */
@@ -5376,6 +5396,8 @@ do_unlink:
 	DBG_NOTICE("%s: rollback and unlink '%s'\n",
 		   nt_errstr(status),
 		   tmp_dname);
+	/* open_directory() must not reopen the temporary directory */
+	fd_close(fsp);
 	ret = SMB_VFS_UNLINKAT(conn, dirfsp, tmp_atname, AT_REMOVEDIR);
 	if (ret == 0) {
 		DBG_NOTICE("SMB_VFS_UNLINKAT(%s): OK\n",

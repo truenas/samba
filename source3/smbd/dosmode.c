@@ -718,7 +718,12 @@ uint32_t fdos_mode(struct files_struct *fsp)
 		return dosmode_from_fake_filehandle(fsp->fake_file_handle);
 	}
 
-	if (!VALID_STAT(fsp->fsp_name->st)) {
+	/*
+	 * A file that was deleted while open has no links, but it still
+	 * has a type.
+	 */
+	if (!VALID_STAT(fsp->fsp_name->st) &&
+	    ((fsp->fsp_name->st.st_ex_mode & S_IFMT) == 0)) {
 		return 0;
 	}
 
@@ -776,9 +781,7 @@ static const struct {
 	{ FILE_ATTRIBUTE_HIDDEN, ST_EX_ZFS_HIDDEN },
 	{ FILE_ATTRIBUTE_SPARSE, ST_EX_ZFS_SPARSE },
 	{ FILE_ATTRIBUTE_OFFLINE, ST_EX_ZFS_OFFLINE },
-#ifdef DEVELOPER
 	{ FILE_ATTRIBUTE_REPARSE_POINT, ST_EX_ZFS_REPARSE },
-#endif
 };
 
 /*
@@ -1011,6 +1014,7 @@ int file_set_dosmode(connection_struct *conn,
 	mode_t tmp;
 	mode_t unixmode;
 	int ret = -1;
+	bool reparse = (dosmode & FILE_ATTRIBUTE_REPARSE_POINT);
 	NTSTATUS status;
 
 	if (!CAN_WRITE(conn)) {
@@ -1038,6 +1042,12 @@ int file_set_dosmode(connection_struct *conn,
 	if (smb_fname->fsp == NULL) {
 		errno = ENOENT;
 		return -1;
+	}
+
+	/* Only the FSCTLs make a reparse point, but a caller can keep it */
+	if (reparse &&
+	    (fdos_mode(smb_fname->fsp) & FILE_ATTRIBUTE_REPARSE_POINT)) {
+		dosmode |= FILE_ATTRIBUTE_REPARSE_POINT;
 	}
 
 	if (smb_fname->fsp->fsp_flags.posix_open &&
