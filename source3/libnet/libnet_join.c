@@ -1674,8 +1674,10 @@ NTSTATUS libnet_join_ok(struct messaging_context *msg_ctx,
 		return status;
 	}
 
-	/* we don't want any old password */
-	cli_credentials_set_old_password(cli_creds, NULL, CRED_SPECIFIED);
+	/* we only want to verify the current password */
+	cli_credentials_set_old_password(cli_creds, NULL);
+	cli_credentials_set_older_password(cli_creds, NULL);
+	cli_credentials_set_next_password(cli_creds, NULL);
 
 	cli_credentials_set_kerberos_state(cli_creds,
 					   kerberos_state,
@@ -2278,8 +2280,8 @@ static void libnet_join_add_dom_rids_to_builtins(struct dom_sid *domain_sid)
 		DEBUG(10,("Unable to auto-add domain users to BUILTIN\\users "
 			  "during join because winbindd must be running.\n"));
 	} else if (!NT_STATUS_IS_OK(status)) {
-		DEBUG(5, ("Failed to auto-add domain administrators to "
-			  "BUILTIN\\Administrators during join: %s\n",
+		DEBUG(5, ("Failed to auto-add domain users to "
+			  "BUILTIN\\Users during join: %s\n",
 			  nt_errstr(status)));
 	}
 

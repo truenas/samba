@@ -182,6 +182,16 @@ int32_t ctdb_control_trans3_commit(struct ctdb_context *ctdb,
 	struct ctdb_marshall_buffer *m = (struct ctdb_marshall_buffer *)recdata.dptr;
 	struct ctdb_db_context *ctdb_db;
 
+	if (recdata.dsize < offsetof(struct ctdb_marshall_buffer, data)) {
+		DBG_ERR("Invalid packet\n");
+		return -1;
+	}
+	if (m->count >
+	    recdata.dsize - offsetof(struct ctdb_marshall_buffer, data)) {
+		DBG_ERR("Invalid packet\n");
+		return -1;
+	}
+
 	if (ctdb->recovery_mode != CTDB_RECOVERY_NORMAL) {
 		DEBUG(DEBUG_INFO,("rejecting ctdb_control_trans3_commit when recovery active\n"));
 		return -1;
@@ -231,8 +241,8 @@ int32_t ctdb_control_trans3_commit(struct ctdb_context *ctdb,
 
 	talloc_set_destructor(state, ctdb_persistent_state_destructor);
 
-	for (i = 0; i < ctdb->vnn_map->size; i++) {
-		struct ctdb_node *node = ctdb->nodes[ctdb->vnn_map->map[i]];
+	for (i = 0; i < ctdb->num_nodes; i++) {
+		struct ctdb_node *node = ctdb->nodes[i];
 		int ret;
 
 		/* only send to active nodes */

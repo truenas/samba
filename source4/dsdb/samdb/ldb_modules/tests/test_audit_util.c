@@ -941,7 +941,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 
 	struct ldb_dn *dn = NULL;
 
-	const char * const DN = "dn=CN=USER,CN=Users,DC=SAMBA,DC=ORG";
+	const char * const DN = "CN=USER,CN=Users,DC=SAMBA,DC=ORG";
 	const char *s = NULL;
 
 	TALLOC_CTX *ctx = talloc_new(NULL);
@@ -954,7 +954,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	/*
 	 * Try an empty request.
 	 */
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -962,7 +962,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_ADD;
 	req->op.add.message = NULL;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -970,7 +970,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_MODIFY;
 	req->op.mod.message = NULL;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -978,7 +978,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_ADD;
 	req->op.add.message = msg;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -986,7 +986,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_ADD;
 	req->op.mod.message = msg;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -999,7 +999,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_ADD;
 	req->op.add.message = msg;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_non_null(s);
 	assert_string_equal(DN, s);
 
@@ -1008,7 +1008,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_MODIFY;
 	req->op.mod.message = msg;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_non_null(s);
 	assert_string_equal(DN, s);
 
@@ -1017,7 +1017,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_DELETE;
 	req->op.del.dn = NULL;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -1025,7 +1025,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_DELETE;
 	req->op.del.dn = dn;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_non_null(s);
 	assert_string_equal(DN, s);
 
@@ -1034,7 +1034,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_RENAME;
 	req->op.rename.olddn = NULL;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -1042,7 +1042,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 */
 	req->operation = LDB_RENAME;
 	req->op.rename.olddn = dn;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_non_null(s);
 	assert_string_equal(DN, s);
 
@@ -1051,7 +1051,7 @@ static void test_dsdb_audit_get_primary_dn(void **state)
 	 * associated with it for logging purposes.
 	 */
 	req->operation = LDB_EXTENDED;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	TALLOC_FREE(ctx);
@@ -1108,7 +1108,7 @@ static void test_dsdb_audit_get_secondary_dn(void **state)
 
 	struct ldb_dn *dn = NULL;
 
-	const char * const DN = "dn=CN=USER,CN=Users,DC=SAMBA,DC=ORG";
+	const char * const DN = "CN=USER,CN=Users,DC=SAMBA,DC=ORG";
 	const char *s = NULL;
 
 	TALLOC_CTX *ctx = talloc_new(NULL);
@@ -1120,7 +1120,7 @@ static void test_dsdb_audit_get_secondary_dn(void **state)
 	/*
 	 * Try an empty request.
 	 */
-	s = dsdb_audit_get_secondary_dn(req);
+	s = dsdb_audit_get_secondary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -1128,7 +1128,7 @@ static void test_dsdb_audit_get_secondary_dn(void **state)
 	 */
 	req->operation = LDB_RENAME;
 	req->op.rename.newdn = NULL;
-	s = dsdb_audit_get_secondary_dn(req);
+	s = dsdb_audit_get_secondary_dn(ctx, req);
 	assert_null(s);
 
 	/*
@@ -1136,7 +1136,7 @@ static void test_dsdb_audit_get_secondary_dn(void **state)
 	 */
 	req->operation = LDB_RENAME;
 	req->op.rename.newdn = dn;
-	s = dsdb_audit_get_secondary_dn(req);
+	s = dsdb_audit_get_secondary_dn(ctx, req);
 	assert_non_null(s);
 	assert_string_equal(DN, s);
 
@@ -1145,7 +1145,7 @@ static void test_dsdb_audit_get_secondary_dn(void **state)
 	 * associated with it for logging purposes.
 	 */
 	req->operation = LDB_EXTENDED;
-	s = dsdb_audit_get_primary_dn(req);
+	s = dsdb_audit_get_primary_dn(ctx, req);
 	assert_null(s);
 
 	TALLOC_FREE(ctx);

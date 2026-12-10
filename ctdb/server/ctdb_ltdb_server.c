@@ -1109,7 +1109,14 @@ int32_t ctdb_control_db_attach(struct ctdb_context *ctdb,
 	struct ctdb_db_context *db;
 	struct ctdb_node *node = ctdb->nodes[ctdb->pnn];
 	struct ctdb_client *client = NULL;
+	char *t = NULL;
 	uint32_t opcode;
+
+	t = memchr(indata.dptr, '\0', indata.dsize);
+	if (t == NULL) {
+		DBG_ERR("Invalid packet\n");
+		return -1;
+	}
 
 	if (ctdb->tunable.allow_client_db_attach == 0) {
 		DEBUG(DEBUG_ERR, ("DB Attach to database %s denied by tunable "
@@ -1648,6 +1655,15 @@ int32_t ctdb_control_get_db_statistics(struct ctdb_context *ctdb,
 	       offsetof(struct ctdb_db_statistics_old, hot_keys_wire));
 
 	stats->num_hot_keys = MAX_HOT_KEYS;
+
+	/*
+	 * The key pointers are meaningless for the receiver,
+	 * tdb_data_struct_pull() ignores them, so we don't
+	 * leak our heap addresses.
+	 */
+	for (i = 0; i < MAX_HOT_KEYS; i++) {
+		stats->hot_keys[i].key.dptr = NULL;
+	}
 
 	ptr = &stats->hot_keys_wire[0];
 	for (i = 0; i < MAX_HOT_KEYS; i++) {
