@@ -197,7 +197,7 @@ bool torture_bind_authcontext(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	if (!NT_STATUS_IS_OK(status)) {
@@ -432,7 +432,7 @@ static bool torture_bind_samba3(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	if (!NT_STATUS_IS_OK(status)) {
@@ -1407,7 +1407,7 @@ static bool torture_netlogon_samba3(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok(torture, status, "smbcli_full_connection failed\n");
@@ -1486,7 +1486,7 @@ static bool test_join3(struct torture_context *tctx,
 					"IPC$", NULL, lpcfg_socket_options(tctx->lp_ctx),
 					smb_creds,
 					tctx->lp_ctx,
-					lpcfg_resolve_context(tctx->lp_ctx),
+					lpcfg_resolve_context(tctx->lp_ctx, tctx),
 					tctx->ev, &options, &session_options,
 					lpcfg_gensec_settings(tctx, tctx->lp_ctx));
 	torture_assert_ntstatus_ok(tctx, status,
@@ -1812,7 +1812,7 @@ static bool torture_samba3_rpc_getusername(struct torture_context *torture)
 		"IPC$", NULL,
 		lpcfg_socket_options(torture->lp_ctx), anon_creds,
 		torture->lp_ctx,
-		lpcfg_resolve_context(torture->lp_ctx),
+		lpcfg_resolve_context(torture->lp_ctx, torture),
 		torture->ev, &options, &session_options,
 		lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok(torture, status, "anon smbcli_full_connection failed\n");
@@ -1831,7 +1831,7 @@ static bool torture_samba3_rpc_getusername(struct torture_context *torture)
 		"IPC$", NULL, lpcfg_socket_options(torture->lp_ctx),
 		samba_cmdline_get_creds(),
 		torture->lp_ctx,
-		lpcfg_resolve_context(torture->lp_ctx), torture->ev, &options,
+		lpcfg_resolve_context(torture->lp_ctx, torture), torture->ev, &options,
 		&session_options, lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok(torture, status, "smbcli_full_connection failed\n");
 
@@ -2472,7 +2472,7 @@ static bool torture_samba3_rpc_sharesec(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					test_credentials,
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev,
 					&options,
 					&session_options,
@@ -3436,7 +3436,7 @@ static bool torture_rpc_smb_reauth1(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
@@ -3476,7 +3476,12 @@ static bool torture_rpc_smb_reauth1(struct torture_context *torture)
 	torture_assert_goto(torture, (authority_name_saved != NULL), ret, done,
 			    "talloc failed");
 
-	/* smb re-authenticate as anonymous */
+	/*
+	 * smb re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 
@@ -3488,10 +3493,13 @@ static bool torture_rpc_smb_reauth1(struct torture_context *torture)
 	io.in.gensec_settings = lpcfg_gensec_settings(torture, torture->lp_ctx);
 
 	status = smb_composite_sesssetup(cli->session, &io);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done,
+					   "session reauth to anon "
+					   "returned unexpected status");
 
-	/* re-do lsa getusername after reauth */
+	/* re-do lsa getusername after reauth fails, as the session is gone */
 
 	TALLOC_FREE(authority_name_p);
 	TALLOC_FREE(account_name_p);
@@ -3502,20 +3510,12 @@ static bool torture_rpc_smb_reauth1(struct torture_context *torture)
 	r.out.account_name = &account_name_p;
 
 	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_CONNECTION_DISCONNECTED,
+					   ret, done,
+					   "GetUserName returned unexpected status");
 
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
-
-	/* smb re-auth again to the original user */
+	/* smb re-auth again to the original user is not possible anymore */
 
 	ZERO_STRUCT(io);
 	io.in.sesskey         = cli->transport->negotiate.sesskey;
@@ -3525,32 +3525,11 @@ static bool torture_rpc_smb_reauth1(struct torture_context *torture)
 	io.in.gensec_settings = lpcfg_gensec_settings(torture, torture->lp_ctx);
 
 	status = smb_composite_sesssetup(cli->session, &io);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
-
-	/* re-do lsa getusername */
-
-	TALLOC_FREE(authority_name_p);
-	TALLOC_FREE(account_name_p);
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_DOS(ERRSRV, ERRbaduid),
+					   ret, done,
+					   "session reauth to original user "
+					   "returned unexpected status");
 
 	ret = true;
 
@@ -3574,12 +3553,6 @@ static bool torture_rpc_smb_reauth2(struct torture_context *torture)
 	struct smbcli_session_options session_options;
 
 	struct dcerpc_pipe *lsa_pipe;
-	struct dcerpc_binding_handle *lsa_handle;
-	struct lsa_GetUserName r;
-	struct lsa_String *authority_name_p = NULL;
-	char *authority_name_saved = NULL;
-	struct lsa_String *account_name_p = NULL;
-	char *account_name_saved = NULL;
 	struct cli_credentials *anon_creds = NULL;
 	struct smb_composite_sesssetup io;
 
@@ -3595,13 +3568,18 @@ static bool torture_rpc_smb_reauth2(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
 					"smbcli_full_connection failed");
 
-	/* smb re-authenticate as anonymous */
+	/*
+	 * smb re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 
@@ -3613,46 +3591,22 @@ static bool torture_rpc_smb_reauth2(struct torture_context *torture)
 	io.in.gensec_settings = lpcfg_gensec_settings(torture, torture->lp_ctx);
 
 	status = smb_composite_sesssetup(cli->session, &io);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done,
+					   "session reauth to anon "
+					   "returned unexpected status");
 
-	/* open the lsa pipe */
+	/* open the lsa pipe fails, as the session is gone */
 
 	status = pipe_bind_smb(torture, mem_ctx, cli->tree, "\\lsarpc",
 			       &ndr_table_lsarpc, &lsa_pipe);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"pipe_bind_smb failed");
-	lsa_handle = lsa_pipe->binding_handle;
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_DOS(ERRSRV, ERRbaduid),
+					   ret, done,
+					   "pipe_bind_smb returned unexpected status");
 
-	/* lsa getusername */
-
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_comment(torture, "lsa_GetUserName gave '%s\\%s'\n",
-			authority_name_p->string,
-			account_name_p->string);
-
-	account_name_saved = talloc_strdup(mem_ctx, account_name_p->string);
-	torture_assert_goto(torture, (account_name_saved != NULL), ret, done,
-			    "talloc failed");
-	authority_name_saved = talloc_strdup(mem_ctx, authority_name_p->string);
-	torture_assert_goto(torture, (authority_name_saved != NULL), ret, done,
-			    "talloc failed");
-
-	/* smb re-auth again to the original user */
+	/* smb re-auth again to the original user is not possible anymore */
 
 	ZERO_STRUCT(io);
 	io.in.sesskey         = cli->transport->negotiate.sesskey;
@@ -3662,32 +3616,11 @@ static bool torture_rpc_smb_reauth2(struct torture_context *torture)
 	io.in.gensec_settings = lpcfg_gensec_settings(torture, torture->lp_ctx);
 
 	status = smb_composite_sesssetup(cli->session, &io);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
-
-	/* re-do lsa getusername after reauth */
-
-	TALLOC_FREE(authority_name_p);
-	TALLOC_FREE(account_name_p);
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_DOS(ERRSRV, ERRbaduid),
+					   ret, done,
+					   "session reauth to original user "
+					   "returned unexpected status");
 
 	ret = true;
 
@@ -3726,7 +3659,7 @@ static bool torture_rpc_smb2_reauth1(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -3771,17 +3704,25 @@ static bool torture_rpc_smb2_reauth1(struct torture_context *torture)
 	torture_assert_goto(torture, (authority_name_saved != NULL), ret, done,
 			    "talloc failed");
 
-	/* smb re-authenticate as anonymous */
+	/*
+	 * smb re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done,
+					   "session reauth to anon "
+					   "returned unexpected status");
 
-	/* re-do lsa getusername after reauth */
+	/* re-do lsa getusername after reauth fails, as the session is gone */
 
 	TALLOC_FREE(authority_name_p);
 	TALLOC_FREE(account_name_p);
@@ -3792,50 +3733,21 @@ static bool torture_rpc_smb2_reauth1(struct torture_context *torture)
 	r.out.account_name = &account_name_p;
 
 	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_CONNECTION_DISCONNECTED,
+					   ret, done,
+					   "GetUserName returned unexpected status");
 
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
-
-	/* smb re-auth again to the original user */
+	/* smb re-auth again to the original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
-
-	/* re-do lsa getusername */
-
-	TALLOC_FREE(authority_name_p);
-	TALLOC_FREE(account_name_p);
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_USER_SESSION_DELETED,
+					   ret, done,
+					   "session reauth to original user "
+					   "returned unexpected status");
 
 	ret = true;
 
@@ -3857,12 +3769,6 @@ static bool torture_rpc_smb2_reauth2(struct torture_context *torture)
 	struct smbcli_options options;
 
 	struct dcerpc_pipe *lsa_pipe;
-	struct dcerpc_binding_handle *lsa_handle;
-	struct lsa_GetUserName r;
-	struct lsa_String *authority_name_p = NULL;
-	char *authority_name_saved = NULL;
-	struct lsa_String *account_name_p = NULL;
-	char *account_name_saved = NULL;
 	struct cli_credentials *anon_creds = NULL;
 	const char *host = torture_setting_string(torture, "host", NULL);
 	struct smb2_tree *tree;
@@ -3876,7 +3782,7 @@ static bool torture_rpc_smb2_reauth2(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -3887,83 +3793,43 @@ static bool torture_rpc_smb2_reauth2(struct torture_context *torture)
 	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
 					"smb2_connect failed");
 
-	/* smb re-authenticate as anonymous */
+	/*
+	 * smb re-authenticate as anonymous,
+	 * this is rejected as the primary sid
+	 * of the token is not allowed to change
+	 * and the session is deleted.
+	 */
 
 	anon_creds = cli_credentials_init_anon(mem_ctx);
 
 	status = smb2_session_setup_spnego(tree->session,
 					   anon_creds,
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_ACCESS_DENIED,
+					   ret, done,
+					   "session reauth to anon "
+					   "returned unexpected status");
 
-	/* open the lsa pipe */
+	/* open the lsa pipe fails, as the session is gone */
 
 	status = pipe_bind_smb2(torture, mem_ctx, tree, "lsarpc",
 			        &ndr_table_lsarpc, &lsa_pipe);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"pipe_bind_smb2 failed");
-	lsa_handle = lsa_pipe->binding_handle;
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_USER_SESSION_DELETED,
+					   ret, done,
+					   "pipe_bind_smb2 returned unexpected status");
 
-	/* lsa getusername */
-
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_comment(torture, "lsa_GetUserName gave '%s\\%s'\n",
-			authority_name_p->string,
-			account_name_p->string);
-
-	account_name_saved = talloc_strdup(mem_ctx, account_name_p->string);
-	torture_assert_goto(torture, (account_name_saved != NULL), ret, done,
-			    "talloc failed");
-	authority_name_saved = talloc_strdup(mem_ctx, authority_name_p->string);
-	torture_assert_goto(torture, (authority_name_saved != NULL), ret, done,
-			    "talloc failed");
-
-	/* smb re-auth again to the original user */
+	/* smb re-auth again to the original user is not possible anymore */
 
 	status = smb2_session_setup_spnego(tree->session,
 					   samba_cmdline_get_creds(),
 					   0 /* previous_session_id */);
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"session reauth to anon failed");
-
-	/* re-do lsa getusername */
-
-	TALLOC_FREE(authority_name_p);
-	TALLOC_FREE(account_name_p);
-	ZERO_STRUCT(r);
-	r.in.system_name = "\\";
-	r.in.account_name = &account_name_p;
-	r.in.authority_name = &authority_name_p;
-	r.out.account_name = &account_name_p;
-
-	status = dcerpc_lsa_GetUserName_r(lsa_handle, mem_ctx, &r);
-
-	authority_name_p = *r.out.authority_name;
-
-	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
-					"GetUserName failed");
-	torture_assert_ntstatus_ok_goto(torture, r.out.result, ret, done,
-					"GetUserName failed");
-
-	torture_assert_goto(torture, (strcmp(authority_name_p->string, authority_name_saved) == 0),
-			    ret, done, "authority_name not equal after reauth to anon");
-	torture_assert_goto(torture, (strcmp(account_name_p->string, account_name_saved) == 0),
-			    ret, done, "account_name not equal after reauth to anon");
+	torture_assert_ntstatus_equal_goto(torture, status,
+					   NT_STATUS_USER_SESSION_DELETED,
+					   ret, done,
+					   "session reauth to original user "
+					   "returned unexpected status");
 
 	ret = true;
 
@@ -3996,7 +3862,7 @@ static bool torture_rpc_smb1_pipe_name(struct torture_context *torture)
 					lpcfg_socket_options(torture->lp_ctx),
 					samba_cmdline_get_creds(),
 					torture->lp_ctx,
-					lpcfg_resolve_context(torture->lp_ctx),
+					lpcfg_resolve_context(torture->lp_ctx, torture),
 					torture->ev, &options, &session_options,
 					lpcfg_gensec_settings(torture, torture->lp_ctx));
 	torture_assert_ntstatus_ok_goto(torture, status, ret, done,
@@ -4243,7 +4109,7 @@ static bool torture_rpc_smb2_pipe_name(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -4337,7 +4203,7 @@ static bool torture_rpc_smb2_pipe_read_close(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -4421,7 +4287,7 @@ static bool torture_rpc_smb2_pipe_read_tdis(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -4505,7 +4371,7 @@ static bool torture_rpc_smb2_pipe_read_logoff(struct torture_context *torture)
 			      host,
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -4584,7 +4450,7 @@ static bool torture_rpc_lsa_over_netlogon(struct torture_context *torture)
 			      torture_setting_string(torture, "host", NULL),
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,
@@ -4655,7 +4521,7 @@ static bool torture_rpc_pipes_supported_interfaces(
 			      torture_setting_string(torture, "host", NULL),
 			      "IPC$",
 			      torture->lp_ctx,
-			      lpcfg_resolve_context(torture->lp_ctx),
+			      lpcfg_resolve_context(torture->lp_ctx, torture),
 			      samba_cmdline_get_creds(),
 			      &tree,
 			      torture->ev,

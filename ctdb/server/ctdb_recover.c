@@ -36,6 +36,8 @@
 #include "ctdb_private.h"
 #include "ctdb_client.h"
 
+#include "protocol/protocol_private.h"
+
 #include "common/system.h"
 #include "common/common.h"
 #include "common/logging.h"
@@ -67,24 +69,32 @@ ctdb_control_getvnnmap(struct ctdb_context *ctdb, uint32_t opcode, TDB_DATA inda
 int
 ctdb_control_setvnnmap(struct ctdb_context *ctdb, uint32_t opcode, TDB_DATA indata, TDB_DATA *outdata)
 {
-	struct ctdb_vnn_map_wire *map = (struct ctdb_vnn_map_wire *)indata.dptr;
+	struct ctdb_vnn_map *new = NULL;
+	size_t npull = 0;
+	int ret = 0;
 
 	if (ctdb->recovery_mode != CTDB_RECOVERY_ACTIVE) {
 		DEBUG(DEBUG_ERR, ("Attempt to set vnnmap when not in recovery\n"));
 		return -1;
 	}
 
+	ret = ctdb_vnn_map_pull(indata.dptr, indata.dsize, ctdb, &new, &npull);
+	if (ret != 0) {
+		switch (ret) {
+		case ENOMEM:
+			DBG_ERR("Memory allocation error\n");
+			break;
+		case EMSGSIZE:
+			DBG_ERR("Invalid packet\n");
+			break;
+		default:
+			DBG_ERR("Unexpected error (%d)\n", ret);
+		}
+		return -1;
+	}
+
 	talloc_free(ctdb->vnn_map);
-
-	ctdb->vnn_map = talloc(ctdb, struct ctdb_vnn_map);
-	CTDB_NO_MEMORY(ctdb, ctdb->vnn_map);
-
-	ctdb->vnn_map->generation = map->generation;
-	ctdb->vnn_map->size       = map->size;
-	ctdb->vnn_map->map = talloc_array(ctdb->vnn_map, uint32_t, map->size);
-	CTDB_NO_MEMORY(ctdb, ctdb->vnn_map->map);
-
-	memcpy(ctdb->vnn_map->map, map->map, sizeof(uint32_t)*map->size);
+	ctdb->vnn_map = new;
 
 	return 0;
 }
@@ -395,6 +405,33 @@ failed:
 	state->failed = true;
 }
 
+/*
+ * Abandon a DB push that was started but not confirmed, such as when a
+ * database is thawed during recovery.  This must be called while the
+ * database is still frozen, so the database can be marked unlocked.
+ */
+void ctdb_db_push_cancel(struct ctdb_db_context *ctdb_db)
+{
+	struct db_push_state *state = NULL;
+
+	if (!ctdb_db->push_started) {
+		return;
+	}
+
+	state = (struct db_push_state *)ctdb_db->push_state;
+
+	D_WARNING("Cancelling DB push for %s\n", ctdb_db->db_name);
+
+	if (state != NULL) {
+		srvid_deregister(ctdb_db->ctdb->srv, state->srvid, state);
+		talloc_free(state);
+		ctdb_db->push_state = NULL;
+	}
+
+	ctdb_lockdb_unmark(ctdb_db);
+	ctdb_db->push_started = false;
+}
+
 int32_t ctdb_control_db_push_start(struct ctdb_context *ctdb, TDB_DATA indata)
 {
 	struct ctdb_pulldb_ext *pulldb_ext;
@@ -422,16 +459,14 @@ int32_t ctdb_control_db_push_start(struct ctdb_context *ctdb, TDB_DATA indata)
 		      (__location__ " DB push already started for %s\n",
 		       ctdb_db->db_name));
 
-		/* De-register old state */
-		state = (struct db_push_state *)ctdb_db->push_state;
-		if (state != NULL) {
-			srvid_deregister(ctdb->srv, state->srvid, state);
-			talloc_free(state);
-			ctdb_db->push_state = NULL;
-		}
+		ctdb_db_push_cancel(ctdb_db);
 	}
 
-	state = talloc_zero(ctdb_db, struct db_push_state);
+	/*
+	 * The freeze handle's destructor cancels the push, so the push
+	 * state must not be freed before the freeze handle
+	 */
+	state = talloc_zero(ctdb_db->freeze_handle, struct db_push_state);
 	if (state == NULL) {
 		DEBUG(DEBUG_ERR, (__location__ " Memory allocation error\n"));
 		return -1;
@@ -511,6 +546,7 @@ int32_t ctdb_control_db_push_confirm(struct ctdb_context *ctdb,
 	}
 
 	ctdb_lockdb_unmark(ctdb_db);
+	ctdb_db->push_started = false;
 
 	state = (struct db_push_state *)ctdb_db->push_state;
 	if (state == NULL) {
@@ -532,7 +568,6 @@ int32_t ctdb_control_db_push_confirm(struct ctdb_context *ctdb,
 	outdata->dsize = sizeof(uint32_t);
 
 	talloc_free(state);
-	ctdb_db->push_started = false;
 	ctdb_db->push_state = NULL;
 
 	return 0;
@@ -1049,6 +1084,12 @@ int32_t ctdb_control_try_delete_records(struct ctdb_context *ctdb, TDB_DATA inda
 
 	if (indata.dsize < offsetof(struct ctdb_marshall_buffer, data)) {
 		DEBUG(DEBUG_ERR,(__location__ " invalid data in try_delete_records\n"));
+		return -1;
+	}
+
+	if (reply->count >
+	    indata.dsize - offsetof(struct ctdb_marshall_buffer, data)) {
+		DBG_ERR("Invalid packet\n");
 		return -1;
 	}
 
