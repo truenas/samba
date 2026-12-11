@@ -1409,6 +1409,22 @@ static NTSTATUS smbXsrv_connection_get_acked_bytes(struct smbXsrv_connection *xc
 		return NT_STATUS_OK;
 	}
 
+	if (xconn->ack.unacked_bytes < unacked_bytes &&
+	    xconn->smb2.ros.conn != NULL)
+	{
+		/*
+		 * TrueNAS: smbd counts a PDU when it passes it to the
+		 * truenas_ros reactor, which writes it to the socket
+		 * later. So the kernel can get bytes after the count was
+		 * set to its send queue, at the start of a pending break
+		 * cycle or at the last check. The reactor also writes
+		 * interim responses of its own. That is no error: nothing
+		 * more was acked, count from here.
+		 */
+		xconn->ack.unacked_bytes = unacked_bytes;
+		return NT_STATUS_OK;
+	}
+
 	if (xconn->ack.unacked_bytes < unacked_bytes) {
 		DBG_ERR("xconn->ack.unacked_bytes[%llu] unacked_bytes[%llu]\n",
 			(unsigned long long)xconn->ack.unacked_bytes,
