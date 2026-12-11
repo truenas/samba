@@ -1567,6 +1567,16 @@ static NTSTATUS smbXsrv_client_pending_breaks_updated(struct smbXsrv_client *cli
 			continue;
 		}
 
+		if (!NT_STATUS_IS_OK(xconn->transport.status)) {
+			/*
+			 * The connection is going away and its socket
+			 * is closed, it only waits for its pending
+			 * requests. smbXsrv_pending_break_submit()
+			 * doesn't use it either.
+			 */
+			continue;
+		}
+
 		/*
 		 * Get the current retransmission timeout value.
 		 *
