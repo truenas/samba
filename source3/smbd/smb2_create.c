@@ -2539,6 +2539,15 @@ static bool smbd_smb2_create_cancel(struct tevent_req *req)
 	smb2req = state->smb2req;
 	mid = get_mid_from_smb2req(smb2req);
 
+	if (state->im != NULL) {
+		/*
+		 * schedule_deferred_open_message_smb2() removed our
+		 * callback and runs the create again, which answers it.
+		 * A cancel now would leave the create without an answer.
+		 */
+		return false;
+	}
+
 	if (is_deferred_open_async(state->open_rec)) {
 		/* Can't cancel an async create. */
 		return false;
