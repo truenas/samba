@@ -1136,13 +1136,16 @@ bld.SAMBA3_SUBSYSTEM('INIT_SAMR',
 bld.SAMBA3_SUBSYSTEM('LIBLSA',
                      source='lib/lsa.c')
 
+bld.SAMBA3_SUBSYSTEM('AFPINFO',
+                    source='lib/afpinfo.c')
+
 bld.SAMBA3_SUBSYSTEM('ADOUBLE',
                     source='lib/adouble.c',
-                    deps='STRING_REPLACE')
+                    deps='STRING_REPLACE AFPINFO')
 
 bld.SAMBA3_BINARY('test_adouble',
                  source='lib/test_adouble.c',
-                 deps='smbd_base STRING_REPLACE cmocka',
+                 deps='smbd_base STRING_REPLACE AFPINFO cmocka',
                  for_selftest=True)
 
 bld.SAMBA3_SUBSYSTEM('STRING_REPLACE',
@@ -1296,7 +1299,7 @@ bld.SAMBA3_PYTHON('pysmbd',
 pycredentials = 'pycredentials'
 bld.SAMBA3_PYTHON('pylibsmb',
                   source='libsmb/pylibsmb.c',
-                  deps='smbclient samba-credentials %s' % pycredentials,
+                  deps='smbclient samba-credentials AFPINFO %s' % pycredentials,
                   realname='samba/samba3/libsmb_samba_cwrapper.so'
                   )
 

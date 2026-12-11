@@ -704,3 +704,90 @@ bool run_messaging_read4(int dummy)
 
 	return retval;
 }
+
+/**
+ * read5:
+ *
+ * Messages to ourselves arrive from an immediate event. A reader that
+ * waits for the next message in its callback must get each of them.
+ */
+
+static void read5_timeout(struct tevent_context *ev,
+			  struct tevent_timer *te,
+			  struct timeval current_time,
+			  void *private_data)
+{
+	bool *timed_out = (bool *)private_data;
+
+	*timed_out = true;
+}
+
+bool run_messaging_read5(int dummy)
+{
+	struct tevent_context *ev = NULL;
+	struct messaging_context *msg_ctx = NULL;
+	struct tevent_req *req = NULL;
+	struct tevent_timer *te = NULL;
+	unsigned count = 0;
+	bool timed_out = false;
+	NTSTATUS status;
+	bool retval = false;
+	int i;
+
+	ev = samba_tevent_context_init(talloc_tos());
+	if (ev == NULL) {
+		fprintf(stderr, "tevent_context_init failed\n");
+		goto fail;
+	}
+	msg_ctx = messaging_init(ev, ev);
+	if (msg_ctx == NULL) {
+		fprintf(stderr, "messaging_init failed\n");
+		goto fail;
+	}
+
+	req = msg_count_send(ev, ev, msg_ctx, MSG_SMB_NOTIFY, &count);
+	if (req == NULL) {
+		fprintf(stderr, "msg_count_send failed\n");
+		goto fail;
+	}
+
+	for (i=0; i<2; i++) {
+		status = messaging_send_buf(msg_ctx,
+					    messaging_server_id(msg_ctx),
+					    MSG_SMB_NOTIFY, NULL, 0);
+		if (!NT_STATUS_IS_OK(status)) {
+			fprintf(stderr, "messaging_send_buf failed: %s\n",
+				nt_errstr(status));
+			goto fail;
+		}
+	}
+
+	te = tevent_add_timer(ev, ev, timeval_current_ofs(5, 0),
+			      read5_timeout, &timed_out);
+	if (te == NULL) {
+		fprintf(stderr, "tevent_add_timer failed\n");
+		goto fail;
+	}
+
+	while ((count < 2) && !timed_out) {
+		if (tevent_loop_once(ev) != 0) {
+			fprintf(stderr, "tevent_loop_once failed\n");
+			goto fail;
+		}
+	}
+
+	printf("%u\n", count);
+
+	if (count != 2) {
+		fprintf(stderr, "Got %u msgs, expected 2\n", count);
+		goto fail;
+	}
+
+	retval = true;
+fail:
+	TALLOC_FREE(te);
+	TALLOC_FREE(req);
+	TALLOC_FREE(msg_ctx);
+	TALLOC_FREE(ev);
+	return retval;
+}

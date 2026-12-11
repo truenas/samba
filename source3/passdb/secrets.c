@@ -69,6 +69,9 @@ bool secrets_init_path(const char *private_dir)
 		return False;
 	}
 
+	cli_credentials_set_global_secrets_domain_info_cb(
+		secrets_fetch_or_upgrade_domain_info);
+
 	TALLOC_FREE(frame);
 	return True;
 }
@@ -446,7 +449,7 @@ bool secrets_fetch_afs_key(const char *cell, struct afs_key *result)
 
 	i = ntohl(keyfile->nkeys);
 
-	if (i > SECRETS_AFS_MAXKEYS) {
+	if ((i == 0) || (i > SECRETS_AFS_MAXKEYS)) {
 		BURN_FREE(keyfile, sizeof(*keyfile));
 		return False;
 	}

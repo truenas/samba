@@ -1444,7 +1444,8 @@ echo "=========================================="
 # which is out of scope for this smoke test.
 # Each suite runs independently; the step fails if any regress.
 SMB2_SUITES="smb2.compound_find smb2.sharemode smb2.deny \
-smb2.ioctl.copy_chunk_simple smb2.ioctl.copy_chunk_multi smb2.ioctl.copy_chunk_tiny"
+smb2.ioctl.copy_chunk_simple smb2.ioctl.copy_chunk_multi smb2.ioctl.copy_chunk_tiny \
+smb2.lease.breaking-compound-logoff smb2.multichannel.leases.closed_channel"
 SMB2_STACK_SUITES="smb2.compound smb2.delete-on-close-perms smb2.mkdir \
 smb2.openattr smb2.tcon"
 smb2_fail=0

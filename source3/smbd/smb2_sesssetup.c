@@ -492,8 +492,24 @@ static NTSTATUS smbd_smb2_reauth_generic_return(struct smbXsrv_session *session,
 	struct smbXsrv_session_auth0 *auth = *_auth;
 	struct smbXsrv_connection *xconn = smb2req->xconn;
 	size_t i;
+	bool ok;
 
 	*_auth = NULL;
+
+	/*
+	 * The primary sid of the token is not
+	 * allowed to change during a reauthentication.
+	 */
+	ok = security_token_is_sid(session_info->security_token,
+			&x->global->auth_session_info->security_token->sids[0]);
+	if (!ok) {
+		smbXsrv_session_log_reauth_sid_change(session,
+						      xconn,
+						      "reauth",
+						      session_info);
+		TALLOC_FREE(auth);
+		return NT_STATUS_ACCESS_DENIED;
+	}
 
 	data_blob_clear_free(&session_info->session_key);
 	session_info->session_key = data_blob_dup_talloc_s(
@@ -615,6 +631,10 @@ static NTSTATUS smbd_smb2_bind_auth_return(struct smbXsrv_session *session,
 	ok = security_token_is_sid(session_info->security_token,
 			&x->global->auth_session_info->security_token->sids[0]);
 	if (!ok) {
+		smbXsrv_session_log_reauth_sid_change(session,
+						      xconn,
+						      "bind",
+						      session_info);
 		return NT_STATUS_ACCESS_DENIED;
 	}
 
@@ -717,13 +737,13 @@ static struct tevent_req *smbd_smb2_session_setup_send(TALLOC_CTX *mem_ctx,
 			return tevent_req_post(req, ev);
 		}
 
-		if ((smb2req->session->global->signing_algo >= SMB2_SIGNING_AES128_GMAC) &&
+		if ((smb2req->session->global->signing_algo > SMB2_SIGNING_AES128_CMAC) &&
 		    (smb2req->xconn->smb2.server.sign_algo != smb2req->session->global->signing_algo))
 		{
 			tevent_req_nterror(req, NT_STATUS_REQUEST_OUT_OF_SEQUENCE);
 			return tevent_req_post(req, ev);
 		}
-		if ((smb2req->xconn->smb2.server.sign_algo >= SMB2_SIGNING_AES128_GMAC) &&
+		if ((smb2req->xconn->smb2.server.sign_algo > SMB2_SIGNING_AES128_CMAC) &&
 		    (smb2req->session->global->signing_algo != smb2req->xconn->smb2.server.sign_algo))
 		{
 			tevent_req_nterror(req, NT_STATUS_NOT_SUPPORTED);
