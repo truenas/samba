@@ -16298,6 +16298,10 @@ static struct {
 		.fn    = run_messaging_fdpass2b,
 	},
 	{
+		.name  = "LOCAL-MESSAGING-FDPASS3",
+		.fn    = run_messaging_fdpass3,
+	},
+	{
 		.name  = "LOCAL-MESSAGING-SEND-ALL",
 		.fn    = run_messaging_send_all,
 	},
