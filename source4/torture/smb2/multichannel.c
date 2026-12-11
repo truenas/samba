@@ -2345,6 +2345,152 @@ done:
 }
 
 /*
+ * Lease Break Test with a closed channel:
+ * A channel that ended with a request still pending on it stays with
+ * the client until the request ends. A lease break must not disconnect
+ * the client because of it.
+ *      Connect 2A, 2B
+ *      open file1 in session 2A
+ *      CHANGE_NOTIFY on 2B, pending
+ *      disconnect 2B
+ *      open file1 in session 1
+ *           lease break reaches the client?
+ *      2A still works?
+ */
+static bool test_multichannel_lease_break_closed_channel(
+	struct torture_context *tctx,
+	struct smb2_tree *tree1)
+{
+	const char *host = torture_setting_string(tctx, "host", NULL);
+	const char *share = torture_setting_string(tctx, "share", NULL);
+	struct cli_credentials *credentials = samba_cmdline_get_creds();
+	NTSTATUS status;
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	struct smb2_handle h_dir = {{0}};
+	struct smb2_handle h_client1_file1 = {{0}};
+	struct smb2_handle h_client2_file1 = {{0}};
+	struct smb2_create io1;
+	struct smb2_notify notify = {};
+	struct smb2_request *notify_req = NULL;
+	union smb_fileinfo finfo = {};
+	bool ret = true;
+	const char *fname1 = BASEDIR "\\lease_break_closed_channel.dat";
+	struct smb2_tree *tree2A = NULL;
+	struct smb2_tree *tree2B = NULL;
+	struct smb2_transport *transport1 = tree1->session->transport;
+	struct smbcli_options transport2_options;
+	struct smb2_session *session1 = tree1->session;
+	struct smb2_lease ls1;
+
+	if (!test_multichannel_initial_checks(tctx, tree1)) {
+		return true;
+	}
+
+	torture_comment(tctx, "Lease break with a closed channel\n");
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+
+	transport1->lease.handler = torture_lease_handler;
+	transport1->lease.private_data = tree1;
+
+	status = torture_smb2_testdir(tree1, BASEDIR, &h_dir);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	smb2_util_close(tree1, h_dir);
+	ZERO_STRUCT(h_dir);
+	smb2_util_unlink(tree1, fname1);
+
+	transport2_options = transport1->options;
+
+	ret = test_multichannel_create_channels(tctx, host, share,
+						  credentials,
+						  &transport2_options,
+						  &tree2A, &tree2B, NULL);
+	torture_assert(tctx, ret, "Could not create channels.\n");
+
+	/* 2a opens file1 */
+	torture_comment(tctx, "client2 opens fname1 via session 2A\n");
+	smb2_lease_create(&io1, &ls1, false, fname1, LEASE2F1,
+			  smb2_util_lease_state("RHW"));
+	test_multichannel_init_smb_create(&io1);
+	status = smb2_create(tree2A, mem_ctx, &io1);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	h_client2_file1 = io1.out.file.handle;
+	CHECK_LEASE(&io1, "RHW", true, LEASE2F1, 0);
+	CHECK_VAL(lease_break_info.count, 0);
+
+	/* A CHANGE_NOTIFY of session 2 waits on 2B */
+	torture_comment(tctx, "client2 waits for a change via session 2B\n");
+	status = torture_smb2_testdir(tree2B, BASEDIR, &h_dir);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	notify.in.recursive = 0;
+	notify.in.buffer_size = 1000;
+	notify.in.file.handle = h_dir;
+	notify.in.completion_filter = FILE_NOTIFY_CHANGE_NAME;
+	notify_req = smb2_notify_send(tree2B, &notify);
+	torture_assert_goto(tctx, notify_req != NULL, ret, done,
+			    "smb2_notify_send failed\n");
+	while (!notify_req->cancel.can_cancel &&
+	       notify_req->state <= SMB2_REQUEST_RECV)
+	{
+		if (tevent_loop_once(tctx->ev) != 0) {
+			break;
+		}
+	}
+	torture_assert_goto(tctx, notify_req->cancel.can_cancel,
+			    ret, done, "the CHANGE_NOTIFY did not go async\n");
+
+	/* 2B goes away, the CHANGE_NOTIFY keeps it with client 2 */
+	torture_comment(tctx, "client2 disconnects 2B\n");
+	smbXcli_conn_disconnect(tree2B->session->transport->conn,
+				NT_STATUS_LOCAL_DISCONNECT);
+	smb_msleep(500);
+
+	/* 1 opens file1 - lease break? */
+	torture_comment(tctx, "client1 opens fname1 via session 1\n");
+	smb2_lease_create(&io1, &ls1, false, fname1, LEASE1F1,
+			  smb2_util_lease_state("RHW"));
+	status = smb2_create(tree1, mem_ctx, &io1);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	h_client1_file1 = io1.out.file.handle;
+	CHECK_CREATED(&io1, EXISTED, FILE_ATTRIBUTE_ARCHIVE);
+	CHECK_LEASE(&io1, "RH", true, LEASE1F1, 0);
+	CHECK_BREAK_INFO("RHW", "RH", LEASE2F1);
+	CHECK_VAL(lease_break_info.count, 1);
+
+	/* 2A still works */
+	torture_comment(tctx, "client2 uses fname1 via session 2A\n");
+	finfo.generic.level = RAW_FILEINFO_POSITION_INFORMATION;
+	finfo.generic.in.file.handle = h_client2_file1;
+	status = smb2_getinfo_file(tree2A, mem_ctx, &finfo);
+	CHECK_STATUS(status, NT_STATUS_OK);
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+done:
+	tree1->session = session1;
+
+	if (!smb2_util_handle_empty(h_client1_file1)) {
+		smb2_util_close(tree1, h_client1_file1);
+	}
+	if (tree2A != NULL) {
+		if (!smb2_util_handle_empty(h_client2_file1)) {
+			smb2_util_close(tree2A, h_client2_file1);
+		}
+		if (!smb2_util_handle_empty(h_dir)) {
+			smb2_util_close(tree2A, h_dir);
+		}
+	}
+
+	smb2_util_unlink(tree1, fname1);
+	smb2_deltree(tree1, BASEDIR);
+
+	test_multichannel_free_channels(tree2A, tree2B, NULL);
+	talloc_free(tree1);
+	talloc_free(mem_ctx);
+
+	return ret;
+}
+
+/*
  * Test channel merging race
  * This is a regression test for
  * https://bugzilla.samba.org/show_bug.cgi?id=15346
@@ -2745,6 +2891,8 @@ struct torture_suite *torture_smb2_multichannel_init(TALLOC_CTX *ctx)
 				     test_multichannel_lease_break_test3);
 	torture_suite_add_1smb2_test(suite_leases, "test4",
 				     test_multichannel_lease_break_test4);
+	torture_suite_add_1smb2_test(suite_leases, "closed_channel",
+				     test_multichannel_lease_break_closed_channel);
 	torture_suite_add_1smb2_test(suite_bugs, "bug_15346",
 				     test_multichannel_bug_15346);
 
