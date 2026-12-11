@@ -26,7 +26,7 @@ use Parse::Pidl::CUtil qw(get_pointer_to get_value_of get_array_element);
 use Parse::Pidl::NDR qw(GetPrevLevel GetNextLevel ContainsDeferred ContainsPipe is_charset_array);
 use Parse::Pidl::Samba4 qw(is_intree choose_header ArrayDynamicallyAllocated);
 use Parse::Pidl::Samba4::Header qw(GenerateFunctionInEnv GenerateFunctionOutEnv EnvSubstituteValue GenerateStructEnv);
-use Parse::Pidl qw(warning);
+use Parse::Pidl qw(warning fatal);
 
 use vars qw($VERSION);
 $VERSION = '0.01';
@@ -201,6 +201,24 @@ sub ParseArrayPushHeader($$$$$$)
 	} else {
 		$size = ParseExpr($l->{SIZE_IS}, $env, $e);
 		$length = ParseExpr($l->{LENGTH_IS}, $env, $e);
+	}
+
+	if (my $range = has_property($e, "range")) {
+		my ($low, $high) = parse_range($range);
+		if ($low < 0) {
+			warning(0, "$low is invalid for the range of an array size");
+		}
+		my @checks = ($size);
+		push(@checks, $length) if ($l->{IS_VARYING} and $length ne $size);
+		foreach my $v (@checks) {
+			if ($low == 0) {
+				$self->pidl("if (($v) > $high) {");
+			} else {
+				$self->pidl("if (($v) < $low || ($v) > $high) {");
+			}
+			$self->pidl("\treturn ndr_push_error($ndr, NDR_ERR_RANGE, \"value (%\"PRIu32\") out of range (%\"PRIu32\" - %\"PRIu32\")\", (uint32_t)($v), (uint32_t)($low), (uint32_t)($high));");
+			$self->pidl("}");
+		}
 	}
 
 	if ((!$l->{IS_SURROUNDING}) and $l->{IS_CONFORMANT}) {
@@ -1067,6 +1085,75 @@ sub ParseDataPush($$$$$$$)
 
 		my $ndr_flags = CalcNdrFlags($l, $primitives, $deferred);
 
+		my $pl = GetPrevLevel($e, $l);
+
+		my $range = has_property($e, "range");
+		if ($range and (not $pl or $pl->{TYPE} ne "ARRAY")) {
+			my $signed = Parse::Pidl::Typelist::is_signed($l->{DATA_TYPE});
+			my ($low, $high) = parse_range($range);
+			if ($low < 0 and not $signed) {
+				warning(0, "$low is invalid for the range of an unsigned type");
+			}
+
+			my $value = has_property($e, "value");
+			my @const_values = ();
+			if (defined($value) and
+			    $low =~ /^-?\d+$/ and
+			    $high =~ /^-?\d+$/)
+			{
+				my @candidates = ($value);
+
+				# value(cond?A:B) with constant A and B
+				if ($value =~ /^[^?:]+\?([^?:]+):([^?:]+)$/) {
+					@candidates = ($1, $2);
+				}
+
+				foreach my $c (@candidates) {
+					$c =~ s/^\s+|\s+$//g;
+					my $v = parse_int($c);
+					if ($v !~ /^\d+$/) {
+						@const_values = ();
+						last;
+					}
+					push(@const_values, $v);
+				}
+			}
+
+			if (scalar(@const_values) > 0) {
+				# A value() that can only result in
+				# constants can't change at runtime,
+				# so we check it here instead of
+				# generating a check that is never
+				# true.
+				foreach my $v (@const_values) {
+					if ($v < $low or $v > $high) {
+						fatal($e->{ORIGINAL}, "value($value) of `$e->{NAME}' is out of range($range)");
+					}
+				}
+			} else {
+				if ($low == 0 and not $signed) {
+					$self->pidl("if (($var_name) > $high) {");
+				} else {
+					$self->pidl("if (($var_name) < $low || ($var_name) > $high) {");
+				}
+
+				my $data_type = mapTypeName($l->{DATA_TYPE});
+				my $fmt = mapTypeSpecifier($data_type);
+
+				if (!defined($fmt)) {
+					if (getType($l->{DATA_TYPE})->{DATA}->{TYPE} eq "ENUM") {
+						$data_type = "int";
+						$fmt = "d";
+					} else {
+						die("Format ($data_type) not supported");
+					}
+				}
+
+				$self->pidl("\treturn ndr_push_error($ndr, NDR_ERR_RANGE, \"value (%$fmt) out of range (%$fmt - %$fmt)\", ($data_type)($var_name), ($data_type)($low), ($data_type)($high));");
+				$self->pidl("}");
+			}
+		}
+
 		# strings are passed by value rather than reference
 		if (need_pointer_to($e, $l, 1)) {
 			$var_name = get_pointer_to($var_name);
@@ -1230,7 +1317,13 @@ sub ParseElementPullLevel
 			$self->pidl("if ($var_name) {");
 			$self->indent;
 
-			if ($l->{POINTER_TYPE} eq "relative" or $l->{POINTER_TYPE} eq "relative_short") {
+			if ($l->{POINTER_TYPE} eq "relative") {
+				$self->pidl("uint32_t _relative_save_offset;");
+				$self->pidl("uint32_t _relative_referent_offset;");
+				$self->pidl("_relative_save_offset = $ndr->offset;");
+				$self->pidl("NDR_CHECK(ndr_pull_relative_ptr2($ndr, $var_name));");
+				$self->pidl("_relative_referent_offset = $ndr->offset;");
+			} elsif ($l->{POINTER_TYPE} eq "relative_short") {
 				$self->pidl("uint32_t _relative_save_offset;");
 				$self->pidl("_relative_save_offset = $ndr->offset;");
 				$self->pidl("NDR_CHECK(ndr_pull_relative_ptr2($ndr, $var_name));");
@@ -1245,7 +1338,9 @@ sub ParseElementPullLevel
 		$self->ParseMemCtxPullEnd($e, $l, $ndr);
 
 		if ($l->{POINTER_TYPE} ne "ref") {
-			if ($l->{POINTER_TYPE} eq "relative" or $l->{POINTER_TYPE} eq "relative_short") {
+			if ($l->{POINTER_TYPE} eq "relative") {
+				$self->pidl("NDR_CHECK(ndr_pull_relative_ptr2_end($ndr, _relative_save_offset, _relative_referent_offset));");
+			} elsif ($l->{POINTER_TYPE} eq "relative_short") {
 				$self->pidl("if ($ndr->offset > $ndr->relative_highest_offset) {");
 				$self->indent;
 				$self->pidl("$ndr->relative_highest_offset = $ndr->offset;");

@@ -3840,11 +3840,13 @@ NTSTATUS smb2cli_req_compound_submit(struct tevent_req **reqs,
 
 		state->smb2.cancel_flags = SVAL(state->smb2.hdr, SMB2_HDR_FLAGS);
 		state->smb2.cancel_flags &= ~SMB2_HDR_FLAG_CHAINED;
-		if (state->conn->smb2.server.sign_algo >= SMB2_SIGNING_AES128_GMAC) {
-			state->smb2.cancel_mid = mid;
-		} else {
-			state->smb2.cancel_mid = 0;
-		}
+		/*
+		 * Without an ASYNC_ID the server can only find
+		 * the request to cancel by its MID, see
+		 * smb2cli_conn_dispatch_incoming() for the
+		 * cancel with ASYNC_ID.
+		 */
+		state->smb2.cancel_mid = mid;
 		state->smb2.cancel_aid = 0;
 
 skip_credits:
@@ -4333,6 +4335,21 @@ static NTSTATUS smb2cli_conn_dispatch_incoming(struct smbXcli_conn *conn,
 			 */
 			state->smb2.cancel_flags |= SMB2_HDR_FLAG_ASYNC;
 			state->smb2.cancel_aid = async_id;
+			if (state->smb2.cancel_mid != UINT64_MAX &&
+			    conn->smb2.server.sign_algo <= SMB2_SIGNING_AES128_CMAC)
+			{
+				/*
+				 * With the legacy signing algorithms
+				 * we use MID=0 for a cancel with
+				 * ASYNC_ID, some servers don't cope
+				 * with the real MID, while the newer
+				 * algorithms don't allow MID=0.
+				 *
+				 * UINT64_MAX means we already sent
+				 * the cancel.
+				 */
+				state->smb2.cancel_mid = 0;
+			}
 
 			if (state->smb2.notify_async) {
 				tevent_req_defer_callback(req, state->ev);
@@ -4394,15 +4411,6 @@ static NTSTATUS smb2cli_conn_dispatch_incoming(struct smbXcli_conn *conn,
 				 * with the channel signing key.
 				 */
 				signing_key = NULL;
-			}
-
-			if (!NT_STATUS_IS_OK(status)) {
-				/*
-				 * Only check the signature of the last response
-				 * of a successful session auth. This matches
-				 * Windows behaviour for NTLM auth and reauth.
-				 */
-				state->smb2.require_signed_response = false;
 			}
 		}
 
@@ -7323,6 +7331,39 @@ NTSTATUS smb2cli_session_set_channel_key(struct smbXcli_session *session,
 					recv_iov, 3);
 	if (!NT_STATUS_IS_OK(status)) {
 		return status;
+	}
+
+	return NT_STATUS_OK;
+}
+
+NTSTATUS smb2cli_session_check_reauth(struct smbXcli_session *session,
+				      const struct iovec *recv_iov)
+{
+	struct smbXcli_conn *conn = session->conn;
+	uint32_t hdr_flags;
+	NTSTATUS status;
+
+	if (conn == NULL) {
+		return NT_STATUS_INVALID_PARAMETER_MIX;
+	}
+
+	if (recv_iov[0].iov_len != SMB2_HDR_BODY) {
+		return NT_STATUS_INVALID_PARAMETER_MIX;
+	}
+
+	if (!smb2_signing_key_valid(session->smb2_channel.signing_key)) {
+		return NT_STATUS_INVALID_PARAMETER_MIX;
+	}
+
+	status = smb2_signing_check_pdu(session->smb2_channel.signing_key,
+					recv_iov, 3);
+	if (!NT_STATUS_IS_OK(status)) {
+		return status;
+	}
+
+	hdr_flags = IVAL(recv_iov[0].iov_base, SMB2_HDR_FLAGS);
+	if (!(hdr_flags & SMB2_HDR_FLAG_SIGNED)) {
+		return NT_STATUS_INVALID_NETWORK_RESPONSE;
 	}
 
 	return NT_STATUS_OK;

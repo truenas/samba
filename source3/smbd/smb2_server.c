@@ -1304,6 +1304,13 @@ static NTSTATUS smbXsrv_connection_get_rto_usecs(struct smbXsrv_connection *xcon
 	uint32_t rto_usecs = 1000000;
 
 #ifdef __HAVE_TCP_INFO_RTO
+	/*
+	 * TCP_INFO is only available for TCP, a QUIC
+	 * socket fails it with ENOPROTOOPT, so QUIC
+	 * uses the default above.
+	 */
+	if (xconn->transport.type == SMB_TRANSPORT_TYPE_TCP ||
+	    xconn->transport.type == SMB_TRANSPORT_TYPE_NBT)
 	{
 		struct tcp_info info;
 		socklen_t ilen = sizeof(info);
@@ -1398,6 +1405,22 @@ static NTSTATUS smbXsrv_connection_get_acked_bytes(struct smbXsrv_connection *xc
 	}
 #endif
 	if (xconn->ack.unacked_bytes == 0) {
+		xconn->ack.unacked_bytes = unacked_bytes;
+		return NT_STATUS_OK;
+	}
+
+	if (xconn->ack.unacked_bytes < unacked_bytes &&
+	    xconn->smb2.ros.conn != NULL)
+	{
+		/*
+		 * TrueNAS: smbd counts a PDU when it passes it to the
+		 * truenas_ros reactor, which writes it to the socket
+		 * later. So the kernel can get bytes after the count was
+		 * set to its send queue, at the start of a pending break
+		 * cycle or at the last check. The reactor also writes
+		 * interim responses of its own. That is no error: nothing
+		 * more was acked, count from here.
+		 */
 		xconn->ack.unacked_bytes = unacked_bytes;
 		return NT_STATUS_OK;
 	}
@@ -1556,6 +1579,16 @@ static NTSTATUS smbXsrv_client_pending_breaks_updated(struct smbXsrv_client *cli
 			/*
 			 * The cycle already started =>
 			 * nothing todo
+			 */
+			continue;
+		}
+
+		if (!NT_STATUS_IS_OK(xconn->transport.status)) {
+			/*
+			 * The connection is going away and its socket
+			 * is closed, it only waits for its pending
+			 * requests. smbXsrv_pending_break_submit()
+			 * doesn't use it either.
 			 */
 			continue;
 		}
@@ -2744,6 +2777,18 @@ static NTSTATUS smbd_smb2_request_check_session(struct smbd_smb2_request *req)
 	if (NT_STATUS_EQUAL(status, NT_STATUS_USER_SESSION_DELETED)) {
 		switch (in_opcode) {
 		case SMB2_OP_SESSSETUP:
+			if (smb2srv_session_is_local(req->xconn->client,
+						     in_session_id))
+			{
+				/*
+				 * The session belongs to us, but it's
+				 * already being shut down, so the
+				 * record in the global database is
+				 * only waiting for pending requests
+				 * and we should not fallback to it.
+				 */
+				break;
+			}
 			status = smb2srv_session_lookup_global(req->xconn->client,
 							       in_session_id,
 							       req,
@@ -3879,6 +3924,7 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 	struct iovec *outhdr = SMBD_SMB2_OUT_HDR_IOV(req);
 	struct iovec *outdyn = SMBD_SMB2_OUT_DYN_IOV(req);
 	NTSTATUS status;
+	bool job_seals;
 	bool ok;
 
 	req->subreq = NULL;
@@ -3944,8 +3990,7 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 	}
 
 	if ((req->current_idx > SMBD_SMB2_NUM_IOV_PER_REQ) &&
-	    (smb2_signing_key_valid(req->last_sign_key)) &&
-	    (firsttf->iov_len == 0))
+	    smb2_signing_key_valid(req->last_sign_key))
 	{
 		int last_idx = req->current_idx - SMBD_SMB2_NUM_IOV_PER_REQ;
 		struct iovec *lasthdr = SMBD_SMB2_IDX_HDR_IOV(req,out,last_idx);
@@ -3995,7 +4040,7 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 			 * TrueNAS: the truenas_ros reactor signs it
 			 * when the reply is complete.
 			 */
-		} else if (req->do_signing && firsttf->iov_len == 0) {
+		} else if (req->do_signing) {
 			struct smbXsrv_session *x = req->session;
 			struct smb2_signing_key *signing_key =
 				smbd_smb2_signing_key(x, xconn, NULL);
@@ -4048,25 +4093,20 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 
 	/*
 	 * now check if we need to sign the current response
+	 *
+	 * This may even happen within a encrypted response, but it's
+	 * not the default, as we check req->was_encrypted and then
+	 * don't set req->do_signing. But other code can later force
+	 * req->do_signing, e.g. the session reauth code.
 	 */
-	if (smbd_smb2_ros_job_seals(req)) {
+	job_seals = smbd_smb2_ros_job_seals(req);
+	if (job_seals) {
 		/*
 		 * TrueNAS: the truenas_ros reactor signs or encrypts
 		 * the reply after the file I/O of its job. The transform
 		 * header has the nonce.
 		 */
-	} else if (firsttf->iov_len == SMB2_TF_HDR_SIZE &&
-		   smbd_smb2_ros_reply_encrypted(req))
-	{
-		/* TrueNAS: the reactor encrypts the reply. */
-	} else if (firsttf->iov_len == SMB2_TF_HDR_SIZE) {
-		status = smb2_signing_encrypt_pdu(req->first_enc_key,
-					firsttf,
-					req->out.vector_count - first_idx);
-		if (!NT_STATUS_IS_OK(status)) {
-			return status;
-		}
-	} else if (req->do_signing &&
+	} else if (req->do_signing && firsttf->iov_len == 0 &&
 		   smbd_smb2_ros_reply_sign(
 			   req, req->current_idx - SMBD_SMB2_NUM_IOV_PER_REQ))
 	{
@@ -4079,6 +4119,26 @@ static NTSTATUS smbd_smb2_request_reply(struct smbd_smb2_request *req)
 		status = smb2_signing_sign_pdu(signing_key,
 					       outhdr,
 					       SMBD_SMB2_NUM_IOV_PER_REQ - 1);
+		if (!NT_STATUS_IS_OK(status)) {
+			return status;
+		}
+	}
+
+	/*
+	 * Finally encrypt the whole response, which might be multiple
+	 * compound responses at the core SMB2 layer, with the
+	 * encryption key of the first response in the compound chain.
+	 */
+	if (job_seals) {
+		/* TrueNAS: the reactor does it after the file I/O. */
+	} else if (firsttf->iov_len == SMB2_TF_HDR_SIZE &&
+		   smbd_smb2_ros_reply_encrypted(req))
+	{
+		/* TrueNAS: the reactor encrypts the reply. */
+	} else if (firsttf->iov_len == SMB2_TF_HDR_SIZE) {
+		status = smb2_signing_encrypt_pdu(req->first_enc_key,
+					firsttf,
+					req->out.vector_count - first_idx);
 		if (!NT_STATUS_IS_OK(status)) {
 			return status;
 		}
@@ -4904,6 +4964,17 @@ NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn)
 		return NT_STATUS_OK;
 	}
 
+	if (xconn->smb2.negprot_mc_pending) {
+		/*
+		 * smb2srv_client_mc_negprot_send() may pass the socket to
+		 * the process that owns the client. The next request is for
+		 * that process, so neither smbd nor a reactor reads it. If
+		 * that process goes away before it takes the socket, we
+		 * answer the negprot ourselves and read again.
+		 */
+		return NT_STATUS_OK;
+	}
+
 	if (state->req != NULL) {
 		/*
 		 * if there is already a tstream_readv_pdu
@@ -4919,11 +4990,9 @@ NTSTATUS smbd_smb2_request_next_incoming(struct smbXsrv_connection *xconn)
 
 	/*
 	 * The reactor adopts the socket only between PDUs, when the send
-	 * queue is empty. It does not adopt it while a multichannel negprot
-	 * can pass the socket to another process.
+	 * queue is empty.
 	 */
 	if (smbd_smb2_ros_wanted(xconn) &&
-	    !xconn->smb2.negprot_mc_pending &&
 	    xconn->smb2.send_queue == NULL)
 	{
 		NTSTATUS status = smbd_smb2_ros_adopt(xconn);

@@ -1,3 +1,660 @@
+                   ===============================
+                   Release Notes for Samba 4.24.10
+                          December 10, 2026
+                   ===============================
+
+
+This is a security release in order to address the following defects:
+
+o CVE-2026-110538: Samba AD authenticated LDAP access permits domain takeover
+
+                   Samba AD low-privilege authenticated LDAP access allows
+                   modification to internal LDB special DNs, which permits
+                   a domain takeover.
+
+                   https://www.samba.org/samba/security/CVE-2026-110538.html
+
+
+o CVE-2026-120972: SMB session reauthentication allows the user of a session
+                   to change
+
+                   A client can reauthenticate an existing SMB session as a
+                   different user while keeping the signing and encryption
+                   keys of the original authentication. Together with a
+                   captured or relayed authentication of another user this
+                   allows to act as that user. An anonymous session is
+                   enough, so no credentials are needed.
+
+                   https://www.samba.org/samba/security/CVE-2026-120972.html
+
+
+o CVE-2026-126983: AES-128-GMAC signing reuses nonces on SMB3 session binds
+                   (multichannel) and in signed SESSION_SETUP error responses
+
+                   This allows an attacker in a man-in-the-middle position
+                   to forge signed SMB requests and responses of a session.
+                   AES-128-GMAC signing was removed, see below.
+
+                   https://www.samba.org/samba/security/CVE-2026-126983.html
+
+
+o CVE-2026-120378: A domain controller can crash winbindd with an invalid
+                   domain index in a name lookup
+
+                   A name lookup reply of a domain controller with a user or
+                   computer without a domain makes winbindd read far behind
+                   the end of an array, which crashes the main winbindd
+                   process.
+
+                   https://www.samba.org/samba/security/CVE-2026-120378.html
+
+
+This release also fixes the following issues, which were already public:
+
+o CVE-2026-125627: AD DC: by-value VLV search with a missing sort attribute
+                   crashes the LDAP worker
+
+o CVE-2026-125628: Pre-auth crash of the AD DC LDAP server via an
+                   ExtendedResponse type confusion
+
+o CVE-2026-125635: LDAP bitwise matching rules disclose protected attribute
+                   values
+
+
+REMOVED FEATURES
+================
+
+AES-128-GMAC signing removed
+----------------------------
+
+The SMB 3.1.1 signing algorithm AES-128-GMAC, which was
+preferred by default since Samba 4.15, reuses nonces when
+a session is bound to an additional connection
+(multichannel), see CVE-2026-126983. As this can't be
+fixed without a protocol change, it was removed from the
+Samba client and server.
+
+The default of "client smb3 signing algorithms" and
+"server smb3 signing algorithms" is now
+"AES-128-CMAC, HMAC-SHA256". If AES-128-GMAC is still listed
+in an existing configuration, it is ignored with a warning,
+testparm and samba-tool testparm also warn about it.
+
+
+smb.conf changes
+================
+
+  Parameter Name                          Description     Default
+  --------------                          -----------     -------
+  client smb3 signing algorithms          Changed default AES-128-CMAC, HMAC-SHA256
+  server smb3 signing algorithms          Changed default AES-128-CMAC, HMAC-SHA256
+
+
+Changes since 4.24.9
+--------------------
+
+o  Zackary Loevseth <zloevseth@gmail.com>
+   * BUG 16214: CVE-2026-125635
+   * BUG 16296: CVE-2026-125627
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 16245: CVE-2026-110538
+   * BUG 16295: CVE-2026-120972
+   * BUG 16314: CVE-2026-126983
+   * BUG 16344: CVE-2026-126983
+
+o  Denis Rastyogin <gerben@altlinux.org>
+   * BUG 16306: CVE-2026-125628
+
+o  Andreas Schneider <asn@samba.org>
+   * BUG 16173: CVE-2026-120378
+
+o  Jennifer Sutton <jennifersutton@catalyst.net.nz>
+   * BUG 16245: CVE-2026-110538
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+Release notes for older releases follow:
+----------------------------------------
+                   ==============================
+                   Release Notes for Samba 4.24.9
+                         December 01, 2026
+                   ==============================
+
+
+This is the latest stable release of the Samba 4.24 release series.
+
+This release also fixes bug 16169, which also has CVE-2026-120377 assigned.
+This only affects deprecated NT4 DC or standalone setups with pdb_ldap
+backend.
+
+Changes since 4.24.8
+--------------------
+
+o  Jeremy Allison <jallison@ciq.com>
+   * BUG 14978: Intermittent segfault+coredump when volume_label calls strlen
+
+o  Dimitry Andric <dimitry@andric.com>
+   * BUG 16278: Possible SIGFPE in vfs_streams_xattr, after 5fa43440ebd3
+
+o  Andrew Bartlett <abartlet@samba.org>
+   * BUG 16128: NTVFS still looks like production software, attracting spurious
+     bug reports
+   * BUG 16129: ntvfs_simple maps SMB names to Unix paths without rejecting dot-
+     dot traversal before filesystem sinks
+
+o  Ralph Boehme <slow@samba.org>
+   * BUG 16232: delay_for_handle_lease_break converts lease-break-ACK timeout
+     into STATUS_ACCESS_DENIED on CLOSE
+   * BUG 16264: replay-cache record leak in smbXsrv_open_close()
+   * BUG 16291: shadow_copy2: previous versions of nested directories fail with
+     catia and disables the RESOLVE_NO_SYMLINKS fast path
+   * BUG 16337: smbd: a deferred SMB2 create uses freed memory to remove its
+     create_guid from the replay cache
+   * BUG 16463: smbd panics ("Bad talloc magic value") on a directory delete
+     during concurrent opens: parse_share_mode_data() frees an
+     uninitialized pointer
+
+o  Muhammad Daffa <muhammaddaffa.info@gmail.com>
+   * BUG 16328: With "max smbd processes" set to a non-zero value, each failed
+     fork() in the smbd listener permanently consumed one process
+     slot.      After enough failures, which resource pressure such
+     as RLIMIT_NPROC      or a pids cgroup limit can cause, smbd
+     refused all new connections      with no worker processes
+     running, and only a restart recovered.
+
+o  Pavel Filipenský <pfilipensky@samba.org>
+   * BUG 16228: Machine account based kinit does not fallback to old, older and
+     next passwords
+   * BUG 16267: Clustered keytab generation needs improvement
+
+o  Hiroshi Ioka <hirochachacha@gmail.com>
+   * BUG 16302: smbtorture smb2.bench tests panic "assert failed: latency >=
+     0.000001" when the wall clock steps backwards
+   * BUG 16316: smbd keeps the old name of an open after a rename that changes
+     only the case
+   * BUG 16319: smbd disconnects an SMB over QUIC client instead of sending it a
+     lease or oplock break (getsockopt TCP_INFO fails)
+
+o  Björn Jacke <bjacke@samba.org>
+   * BUG 9143: Redirection of standard containers (wellKnownObjects)
+
+o  Volker Lendecke <vl@samba.org>
+   * BUG 11255: Handling of trailing period and trailing space in vfs_fruit or
+     smbd
+   * BUG 15346: 2-3min delays at reconnect with smb2_validate_sequence_number:
+     bad message_id 2
+   * BUG 15978: leases torture test flappy (marked flappy)
+   * BUG 16167: pdb_smbpasswd strlen Underflow Causes Out-of-Bounds Array Access
+   * BUG 16238: fruit_renameat does not deal well with ENAMETOOLONG for the
+     sidecar file
+   * BUG 16271: smbd panic on locking calls for fd's without data access
+   * BUG 16374: pthreadpool_tevent: race allocating glue objects crashes
+     test_pthreadpool_tevent_job_send_multiple_3
+   * BUG 16480: tevent: threaded wakeup can be written to a closed and reused fd
+   * BUG 16489: ctdb: vacuum child turns into a fork bomb if it can't connect to
+     ctdbd
+
+o  Yunqing Li <liyunqing@kylinos.cn>
+   * BUG 16475: python: dcerpc: passing object=None to
+     ClientConnection.request() segfaults the Python interpreter
+
+o  Gary Lockyer <gary@catalyst.net.nz>
+   * BUG 13852: Empty attributes list across LDAP
+   * BUG 15746: kinit/heimdal leaks information about password expiry
+
+o  Tristan Madani <tristan@talencesecurity.com>
+   * BUG 16088: SAMR SetSecurity: NULL pointer dereference via empty security
+     descriptor
+   * BUG 16089: SPOOLSS SetPrinter Level 3: NULL pointer dereference via empty
+     security descriptor
+   * BUG 16174: DNS SOA Serial uint32-to-uint16 Truncation Bypasses Update
+     Ordering
+
+o  Weiqiang Meng <sunpeng_yewu1@cmss.chinamobile.com>
+   * BUG 16243: [SECURITY] smbd: hosts allow/deny changes not enforced on
+     existing sessions after reload-config
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 15793: smbpasswd fails in AIX
+   * BUG 16006: warning: assignment discards 'const' qualifier from pointer
+     target type [-Wdiscarded-qualifiers] and C26 fixes
+   * BUG 16228: Machine account based kinit does not fallback to old, older and
+     next passwords
+   * BUG 16275: samba3.rpc.wkssvc(ad_member) intermittently fails with
+     WERR_ACCESS_DENIED
+   * BUG 16284: smbXsrv_session_update stores sessions with num_channels = 0,
+     which smbstatus fails to parse
+   * BUG 16307: pidl: data following an inline [relative] pointer referent is
+     pulled from the referent (e.g. security_token with claims)
+   * BUG 16308: ctdb: CTDB_CONTROL_GET_DB_STATISTICS sends heap pointers of
+     ctdbd to the client
+   * BUG 16309: ctdb: ctdb_sock_addr_push() puts uninitialized memory on the
+     wire
+   * BUG 16310: notifyd: fcn_wait_filter() corrupts the received events (only
+     used by tests)
+   * BUG 16311: registry: a subkey name with more than 255 bytes makes the
+     parent key unusable, longer value names are silently truncated
+   * BUG 16312: groupdb: a group mapping with a name or comment longer than 255
+     bytes can't be found after adding it
+   * BUG 16313: Protect the wire formats shared between cluster nodes against
+     incompatible changes and allow rolling upgrades from 4.25
+   * BUG 16320: smbd: the number of entries of a version 1 user.SAMBA_PAI xattr
+     is read with the wrong size since 4.24
+   * BUG 16321: secrets_fetch_afs_key() reads before the buffer for an AFS
+     keyfile without keys
+   * BUG 16322: ctdb: the client library uses a different size of struct
+     ctdb_ltdb_header than ctdbd on some 32-bit platforms
+   * BUG 16323: authsam_logon_success_accounting() uses freed memory if
+     committing the transaction fails
+   * BUG 16324: cli_chmod_recv() returns the status from freed memory
+   * BUG 16325: smbclient can crash in cli_shutdown() after following a DFS
+     referral
+   * BUG 16326: tevent: freeing a running immediate event after its
+     tevent_context uses the freed tevent_context (crashes ctdbd
+     child processes)
+   * BUG 16370: prefork: stale irpc registrations of killed workers let
+     samba.tests.prefork_restart fail
+   * BUG 16383: samba-tool ntacl sysvolreset/sysvolcheck fail with an uncaught
+     exception without [sysvol] or [netlogon] share
+   * BUG 16387: samba4.drs.samba_tool_drs.python(schema_pair_dc) fails from time
+     to time with "Password has expired"
+   * BUG 16389: selftest: samba3.blackbox.aio_ratelimit.test_aio_ratelimit_basic
+     flaps with "no rate-limiting delay observed"
+   * BUG 16480: tevent: threaded wakeup can be written to a closed and reused fd
+
+o  Anoop C S <anoopcs@samba.org>
+   * BUG 16161: [SECURITY] vfs_fruit fruit_fstatat_meta Variable
+     Shadow NULL Pointer Dereference
+   * BUG 16287: vfs_acl_xattr crashes on zero-sized flistxattr queries
+   * BUG 16484: Missing talloc stackframe in db_ctdb_marshall_add() on CTDB
+     registry write
+
+o  Andreas Schneider <asn@samba.org>
+   * BUG 16267: Clustered keytab generation needs improvement
+   * BUG 16370: prefork: stale irpc registrations of killed workers let
+     samba.tests.prefork_restart fail
+
+o  Martin Schwenke <mschwenke@ddn.com>
+   * BUG 16235: Dynamic interface support in smbd is racy
+   * BUG 16267: Clustered keytab generation needs improvement
+   * BUG 16292: ctdbd crashes during recovery when PID is 1
+   * BUG 16309: ctdb: ctdb_sock_addr_push() puts uninitialized memory on the
+     wire
+   * BUG 16322: ctdb: the client library uses a different size of struct
+     ctdb_ltdb_header than ctdbd on some 32-bit platforms
+
+o  Priyanka Soni <priysoni@redhat.com>
+   * BUG 15324: fruit:time machine max size can only be set to an integer and is
+     ignored if user sets a float
+   * BUG 15379: Spotlight fails if search starts from path containing an Umlaut
+   * BUG 16251: vfs_fruit: failed base rename leaves the AppleDouble sidecar
+     under the destination name
+
+o  Achilleas Stergioulis <achilleasnake@gmail.com>
+   * BUG 14630: Fix Windows password changes for expired accounts when using the
+     MIT KDC backend.
+
+o  Jennifer Sutton <jennifersutton@catalyst.net.nz>
+   * BUG 15691: subunit returns successful exit code even if tests fail or error
+   * BUG 16169: [SECURITY] pdb_ldap User Deletion LDAP Filter Injection via
+     Unescaped Username
+
+o  Xuqing Yang <rigelyoung@icloud.com>
+   * BUG 16217: posix_eadb: use-after-free in push_xattr_blob_tdb_raw() when
+     posix_eadb_add_list() fails
+
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+----------------------------------------------------------------------
+                   ==============================
+                   Release Notes for Samba 4.24.8
+                          October 12, 2026
+                   ==============================
+
+
+This is the latest stable release of the Samba 4.24 release series.
+
+
+Changes since 4.24.7
+--------------------
+
+o  Volker Lendecke <vl@samba.org>
+   * BUG 16200: generate_unique_u64() may not protect against veto_value
+   * BUG 16261: Rename with ReplaceIfExists to a target differing only in case
+     creates a duplicate instead of replacing (regression in
+     bb130f32)
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 15962: SMB3 SESSION SETUP responses must always be signed
+   * BUG 16081: winbindd_child_msg_filter: talloc_get_type_abort crashes when
+     winbind max domain connections > 1
+   * BUG 16200: generate_unique_u64() may not protect against veto_value
+
+o  Kopylov Pavel <pkopylov@cloudlinux.com>
+   * BUG 16239: Fix parsing of uppercase "0X" hex values in the "kdc default
+     domain      supported enctypes" smb.conf parameter.
+
+o  Anoop C S <anoopcs@samba.org>
+   * BUG 16240: smbd temporary mkdir name can exceed NAME_MAX for otherwise
+     valid client names
+   * BUG 16258: Python smbconf transaction_start() lacks a talloc stack frame
+     with CTDB
+
+o  Martin Schwenke <mschwenke@ddn.com>
+   * BUG 16254: CTDB database operations can be run against incorrect nodes
+   * BUG 16273: A node can be banned because it tries to run recovery after
+     losing the cluster lock
+
+o  Shweta Sodani <ssodani@redhat.com>
+   * BUG 15857: All backend  log should honor global log level  "log level = "
+
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+----------------------------------------------------------------------
+                   ==============================
+                   Release Notes for Samba 4.24.7
+                         September 09, 2026
+                   ==============================
+
+
+This is the latest stable release of the Samba 4.24 release series.
+
+
+Changes since 4.24.6
+--------------------
+
+o  Ralph Boehme <slow@samba.org>
+   * BUG 16097: POSIX ACL backend silently discards errors when processing NT
+     ACLs with non-canonical ordering
+
+o  Volker Lendecke <vl@samba.org>
+   * BUG 16225: dns client problems related to EDNS usage
+
+o  Andréas Leroux <aleroux@tranquil.it>
+   * BUG 15988: Samba internal DNS service doesn't handle switch from UDP to TCP
+     when packet is larger than 4k
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 15988: Samba internal DNS service doesn't handle switch from UDP to TCP
+     when packet is larger than 4k
+   * BUG 16194: autobuild failures need to be reported in a more verbose way
+   * BUG 16223: DNS scavenging happens even if fAging is FALSE
+   * BUG 16226: samba-tool dns zoneoptions $DC_SERVER_IP
+     _msdcs.addom.samba.example.com -P --aging=1 gives
+     WERR_INTERNAL_DB_ERROR
+
+o  Andreas Schneider <asn@samba.org>
+   * BUG 16144: Incorrect behavior on stream create-disposition when prior
+     handle is closed
+
+o  Martin Schwenke <mschwenke@ddn.com>
+   * BUG 16082: An inactive node can run recovery resulting in inconsistent
+     databases
+
+o  Shachar Sharon <ssharon@redhat.com>
+   * BUG 16225: dns client problems related to EDNS usage
+
+o  Jennifer Sutton <jennifersutton@catalyst.net.nz>
+   * BUG 16225: dns client problems related to EDNS usage
+
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+----------------------------------------------------------------------
+                   ==============================
+                   Release Notes for Samba 4.24.6
+                          August 13, 2026
+                   ==============================
+
+
+This is the latest stable release of the Samba 4.24 release series.
+
+
+Changes since 4.24.5
+--------------------
+
+o  Ralph Boehme <slow@samba.org>
+   * BUG 15978: leases torture test flappy (marked flappy)
+   * BUG 16065: Memory leak in DRS when replication fails
+
+o  Matthias Grandl <matthias.grandl@croit.io>
+   * BUG 16176: vfs_ceph_snapshots: smbd panics on snapshot access for a share
+     mounted at the CephFS root ("/")
+
+o  Volker Lendecke <vl@samba.org>
+   * BUG 16191: race condition in pthreadpool when forking
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 16065: Memory leak in DRS when replication fails
+   * BUG 16077: witness test flappy needs to be fixed
+   * BUG 16093: temporary read of unrelated or non-existing memory in s3 dfs
+     server
+   * BUG 16094: source4/dsdb/samdb/cracknames.c doesn't use
+     ldb_binary_encode_string() consistently
+   * BUG 16153: dsgetdcname() may not detect an active directory domain if the
+     netbios domain name is given and nmbd nor the nbt service is
+     available
+   * BUG 16199: ndr_{push,pull,print}_{timeval,timespec} encode/decode the value
+     twice
+
+o  Anoop C S <anoopcs@samba.org>
+   * BUG 16186: vfs_ceph_new: smbd crashes when mixing proxy and non-proxy
+     CephFS shares
+
+o  Martin Schwenke <mschwenke@ddn.com>
+   * BUG 15994: CTDB doesn't send tickle ACKs when taking over a released IP
+   * BUG 16152: CTDB can run nested elections, in rare circumstances
+
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+----------------------------------------------------------------------
+                   ==============================
+                   Release Notes for Samba 4.24.5
+                           July 28, 2026
+                   ==============================
+
+
+This is a security release in order to address the following defects:
+
+o CVE-2026-6949:   TSIG packet with name compression can crash DNS
+
+                   Incorrect size calculations when a TSIG record contains
+                   compressed names can lead to a large out-of-bounds write
+                   causing the server to crash.
+
+                   https://www.samba.org/samba/security/CVE-2026-6949.html
+
+
+o CVE-2026-58216:  An authenticated user could possibly crash a KDC process
+
+                   A kpasswd packet that contains malformed ASN.1 might cause
+                   the server to access 6 bytes of unallocated memory. This
+                   memory is not exposed to the user, but in some
+                   circumstances the server could crash.
+
+                   https://www.samba.org/samba/security/CVE-2026-58216.html
+
+
+o CVE-2026-58218:  DNS signing DoS via TKEY name cache exhaustion
+
+                   An unauthenticated user can repeatedly register names TKEY
+                   names, which floods a cache causing legitimate TKEYs to be
+                   expunged. This can practically block the use DNS TSIG
+                   signing.
+
+                   https://www.samba.org/samba/security/CVE-2026-58218.html
+
+
+o CVE-2026-58221:  Samba AD authenticated LDAP access domain takeover
+
+                   Samba AD low-privilege authenticated LDAP access allows
+                   modifications to internal LDB special DNs, which permits a
+                   domain takeover.
+
+                   https://www.samba.org/samba/security/CVE-2026-58221.html
+
+
+o CVE-2026-58222:  Samba AD LDAP Compare filter injection and trusted-request
+                   confusion disclose protected attributes
+
+                   An ordinary authenticated domain user can bypass access
+                   checks and query confidential Active Directory attributes
+                   (such as KDS root keys) via LDAP Compare requests. Due to a
+                   filter injection flaw and trusted execution context, the
+                   LDAP Compare operation can be turned into a
+                   protected-attribute disclosure oracle.
+
+                   https://www.samba.org/samba/security/CVE-2026-58222.html
+
+
+o CVE-2026-58224   The CTDB protocol has bounds checking issues
+
+                   CTDB fails to do integrity checking of received packets.
+                   This includes failure to check field lengths against packet
+                   lengths when unmarshalling packets.
+
+                   https://www.samba.org/samba/security/CVE-2026-58224.html
+
+
+Changes since 4.24.4
+--------------------
+
+o  Douglas Bagnall <douglas.bagnall@catalyst.net.nz>
+   * BUG 16087: CVE-2026-58216
+
+o  Volker Lendecke <vl@samba.org>
+   * BUG 16115: CVE-2026-58218
+
+o  Stefan Metzmacher <metze@samba.org>
+   * BUG 16083: CVE-2026-6949
+   * BUG 16147: CVE-2026-58221
+   * BUG 16148: CVE-2026-58222
+
+o  Martin Schwenke <mschwenke@ddn.com>
+   * BUG 16085: CVE-2026-58224
+
+
+#######################################
+Reporting bugs & Development Discussion
+#######################################
+
+Please discuss this release on the samba-technical mailing list or by
+joining the #samba-technical:matrix.org matrix room, or
+#samba-technical IRC channel on irc.libera.chat.
+
+If you do report problems then please try to send high quality
+feedback. If you don't provide vital information to help us track down
+the problem then you will probably be ignored.  All bug reports should
+be filed under the Samba 4.1 and newer product in the project's Bugzilla
+database (https://bugzilla.samba.org/).
+
+
+======================================================================
+== Our Code, Our Bugs, Our Responsibility.
+== The Samba Team
+======================================================================
+
+
+----------------------------------------------------------------------
                    ==============================
                    Release Notes for Samba 4.24.4
                            June 30, 2026
@@ -56,8 +713,7 @@ database (https://bugzilla.samba.org/).
 ======================================================================
 
 
-Release notes for older releases follow:
-----------------------------------------
+----------------------------------------------------------------------
                    ==============================
                    Release Notes for Samba 4.24.3
                             May 26, 2026
@@ -215,7 +871,7 @@ o  Stefan Metzmacher <metze@samba.org>
    * BUG 15973: smbpasswd can crash winbindd on an AD DC
    * BUG 15995: smbd does not cleanup on disconnect of the transport connection
      on lease break errors
-   * BUG 16059: CVE-2026-40170: thirdparty ngtcp2 needs to be updated
+   * BUG 16059: CVE-2026-40170: third party ngtcp2 needs to be updated
    * BUG 16067: Require NTLMv2 session security on Windows makes trusts to Samba
      unusable
    * BUG 16073: Winbind can change Ownership Of / To A User Who has Homedir / In

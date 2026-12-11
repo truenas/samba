@@ -299,28 +299,42 @@ static void messaging_post_main_event_context(struct tevent_context *ev,
 {
 	struct messaging_context *ctx = talloc_get_type_abort(
 		private_data, struct messaging_context);
+	struct messaging_rec *rec = ctx->posted_msgs;
+	bool consumed;
 
-	while (ctx->posted_msgs != NULL) {
-		struct messaging_rec *rec = ctx->posted_msgs;
-		bool consumed;
+	if (rec == NULL) {
+		return;
+	}
 
-		DLIST_REMOVE(ctx->posted_msgs, rec);
+	DLIST_REMOVE(ctx->posted_msgs, rec);
 
-		consumed = messaging_dispatch_classic(ctx, rec);
-		if (!consumed) {
-			consumed = messaging_dispatch_waiters(
-				ctx, ctx->event_ctx, rec);
+	consumed = messaging_dispatch_classic(ctx, rec);
+	if (!consumed) {
+		consumed = messaging_dispatch_waiters(
+			ctx, ctx->event_ctx, rec);
+	}
+
+	if (!consumed) {
+		uint8_t i;
+
+		for (i=0; i<rec->num_fds; i++) {
+			close(rec->fds[i]);
 		}
+	}
 
-		if (!consumed) {
-			uint8_t i;
+	TALLOC_FREE(rec);
 
-			for (i=0; i<rec->num_fds; i++) {
-				close(rec->fds[i]);
-			}
-		}
-
-		TALLOC_FREE(rec);
+	if (ctx->posted_msgs != NULL) {
+		/*
+		 * One message per run, as from the socket: a
+		 * messaging_filtered_read_send() reader takes one message
+		 * and waits for the next one in its callback, which runs
+		 * from an immediate event of its own.
+		 */
+		tevent_schedule_immediate(im,
+					  ctx->event_ctx,
+					  messaging_post_main_event_context,
+					  ctx);
 	}
 }
 
@@ -1395,6 +1409,13 @@ static void messaging_dispatch_rec(struct messaging_context *msg_ctx,
 			msg_ctx, rec->src, rec->dest, rec->msg_type,
 			&iov, 1, fds, rec->num_fds);
 		if (ret == 0) {
+			/*
+			 * The posted message has the fds now, don't let
+			 * messages_dgm.c close them.
+			 */
+			for (i=0; i<rec->num_fds; i++) {
+				rec->fds[i] = -1;
+			}
 			return;
 		}
 	}

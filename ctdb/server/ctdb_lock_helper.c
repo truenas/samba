@@ -38,6 +38,8 @@ static bool realtime = true;
 struct lock_state {
 	struct tdb_context *tdb;
 	TDB_DATA key;
+	bool record_locked;
+	bool db_locked;
 };
 
 static void set_priority(void)
@@ -67,12 +69,21 @@ static void reset_priority(void)
 	}
 }
 
-static void send_result(int fd, char result)
+static bool send_result(int fd, char result)
 {
-	sys_write(fd, &result, 1);
-	if (result == 1) {
-		exit(1);
+	ssize_t n;
+
+	n = sys_write(fd, &result, 1);
+	if (n != 1) {
+		/*
+		 * Pass on the write failure.  In particular, EPIPE
+		 * means the write failed because the parent has gone
+		 * away.
+		 */
+		return false;
 	}
+
+	return true;
 }
 
 
@@ -131,6 +142,7 @@ static int lock_record(const char *dbpath, const char *dbflags,
 			tdb_errorstr(state->tdb));
 		return 1;
 	}
+	state->record_locked = true;
 
 	reset_priority();
 
@@ -159,6 +171,7 @@ static int lock_db(const char *dbpath, const char *dbflags,
 			tdb_errorstr(state->tdb));
 		return 1;
 	}
+	state->db_locked = true;
 
 	reset_priority();
 
@@ -186,11 +199,6 @@ static struct tevent_req *wait_for_parent_send(TALLOC_CTX *mem_ctx,
 
 	state->ev = ev;
 	state->ppid = ppid;
-
-	if (ppid == 1) {
-		tevent_req_done(req);
-		return tevent_req_post(req, ev);
-	}
 
 	subreq = tevent_wakeup_send(state, ev,
 				    tevent_timeval_current_ofs(5,0));
@@ -242,9 +250,9 @@ static bool wait_for_parent_recv(struct tevent_req *req, int *perr)
 static void cleanup(struct lock_state *state)
 {
 	if (state->tdb != NULL) {
-		if (state->key.dsize == 0) {
+		if (state->db_locked) {
 			tdb_unlockall(state->tdb);
-		} else {
+		} else if (state->record_locked) {
 			tdb_chainunlock(state->tdb, state->key);
 		}
 		tdb_close(state->tdb);
@@ -326,7 +334,19 @@ int main(int argc, char *argv[])
 		exit(1);
 	}
 
-	send_result(write_fd, result);
+	status = send_result(write_fd, result);
+	if (!status) {
+		fprintf(stderr,
+			"locking: Failed to send result (%d)\n",
+			errno);
+		cleanup(&state);
+		exit(1);
+	}
+
+	if (result == 1) {
+		/* The lock was not taken, so there is nothing to hold */
+		exit(1);
+	}
 
 	req = wait_for_parent_send(ev, ev, ppid);
 	if (req == NULL) {
