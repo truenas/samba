@@ -2459,6 +2459,161 @@ done:
 	return ret;
 }
 
+static bool test_lease_breaking_compound_logoff_round(
+	struct torture_context *tctx,
+	struct smb2_tree *tree,
+	const char *fname,
+	unsigned num_echo)
+{
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	struct smb2_transport *transport = tree->session->transport;
+	unsigned request_timeout = transport->options.request_timeout;
+	struct smb2_session *session2 = NULL;
+	struct smb2_tree *tree2 = NULL;
+	struct smb2_create io1 = {};
+	struct smb2_create io2 = {};
+	struct smb2_lease ls1 = {};
+	struct smb2_handle h1 = {};
+	struct smb2_request *req2 = NULL;
+	struct smb2_request *ack_req = NULL;
+	struct smb2_request *echo_req[3] = {};
+	struct smb2_request *logoff_req = NULL;
+	struct smb2_lease_break_ack ack = {};
+	NTSTATUS status;
+	bool ret = true;
+	unsigned i;
+
+	/* Don't wait long for answers that never come. */
+	transport->options.request_timeout = 10;
+
+	torture_assert_goto(tctx,
+			    torture_smb2_session_setup(tctx, transport, 0,
+						       mem_ctx, &session2),
+			    ret, done, "session setup 2");
+	torture_assert_goto(tctx,
+			    torture_smb2_tree_connect(tctx, session2,
+						      mem_ctx, &tree2),
+			    ret, done, "tree connect 2");
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+	lease_break_info.lease_skip_ack = true;
+
+	smb2_lease_create_share(&io1, &ls1, false, fname,
+				smb2_util_share_access("RWD"),
+				LEASE1,
+				smb2_util_lease_state("RWH"));
+	status = smb2_create(tree, mem_ctx, &io1);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	h1 = io1.out.file.handle;
+	CHECK_LEASE(&io1, "RWH", true, LEASE1, 0);
+
+	/* The open of session 2 waits for the ack of the lease break. */
+	smb2_oplock_create(&io2, fname, SMB2_OPLOCK_LEVEL_NONE);
+	req2 = smb2_create_send(tree2, &io2);
+	torture_assert_goto(tctx, req2 != NULL, ret, done, "create send 2");
+	CHECK_BREAK_INFO("RWH", "RH", LEASE1);
+	torture_assert_goto(tctx, req2->state == SMB2_REQUEST_RECV,
+			    ret, done, "the open of session 2 did not wait");
+
+	ack.in.lease.lease_key =
+		lease_break_info.lease_break.current_lease.lease_key;
+	ack.in.lease.lease_state =
+		lease_break_info.lease_break.new_lease_state;
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+
+	status = smb2_transport_compound_start(transport, 2 + num_echo);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	ack_req = smb2_lease_break_ack_send(tree, &ack);
+	torture_assert_goto(tctx, ack_req != NULL, ret, done, "ack send");
+	for (i = 0; i < num_echo; i++) {
+		echo_req[i] = smb2_keepalive_send(transport, tree->session);
+		torture_assert_goto(tctx, echo_req[i] != NULL,
+				    ret, done, "echo send");
+	}
+	logoff_req = smb2_logoff_send(session2);
+	torture_assert_goto(tctx, logoff_req != NULL,
+			    ret, done, "logoff send 2");
+
+	status = smb2_lease_break_ack_recv(ack_req, &ack);
+	ack_req = NULL;
+	CHECK_STATUS(status, NT_STATUS_OK);
+	for (i = 0; i < num_echo; i++) {
+		status = smb2_keepalive_recv(echo_req[i]);
+		echo_req[i] = NULL;
+		CHECK_STATUS(status, NT_STATUS_OK);
+	}
+	status = smb2_logoff_recv(logoff_req);
+	logoff_req = NULL;
+	CHECK_STATUS(status, NT_STATUS_OK);
+
+	/*
+	 * The open ran again before the LOGOFF, the LOGOFF cancelled it,
+	 * or it ran again while the LOGOFF waited for it.
+	 */
+	status = smb2_create_recv(req2, mem_ctx, &io2);
+	req2 = NULL;
+	torture_comment(tctx, "%u echo(es): open of session 2: %s\n",
+			num_echo, nt_errstr(status));
+	if (!NT_STATUS_IS_OK(status) &&
+	    !NT_STATUS_EQUAL(status, NT_STATUS_CANCELLED))
+	{
+		CHECK_STATUS(status, NT_STATUS_USER_SESSION_DELETED);
+	}
+
+done:
+	transport->options.request_timeout = request_timeout;
+	if (!smb2_util_handle_empty(h1)) {
+		smb2_util_close(tree, h1);
+	}
+	/*
+	 * smb2_session_init() made session2 the talloc parent of the
+	 * transport.
+	 */
+	if (session2 != NULL) {
+		tree->session->transport =
+			talloc_steal(tree->session, session2->transport);
+	}
+	talloc_free(mem_ctx);
+	return ret;
+}
+
+/*
+ * smbd runs the second and later requests of a compound from immediate
+ * events. Here the first request acks a lease break that an open of
+ * another session on the same connection waits for, and the last one
+ * logs that session off. With the right number of requests in between,
+ * the LOGOFF comes after smbd scheduled the open to run again, but
+ * before it ran. smbd must still answer the open and the LOGOFF.
+ */
+static bool test_lease_breaking_compound_logoff(struct torture_context *tctx,
+						struct smb2_tree *tree)
+{
+	const char *fname = "lease_breaking_compound_logoff.dat";
+	bool ret = true;
+	unsigned i;
+	uint32_t caps;
+
+	caps = smb2cli_conn_server_capabilities(tree->session->transport->conn);
+	torture_assert(tctx, caps & SMB2_CAP_LEASING, "leases are not supported");
+
+	smb2_util_unlink(tree, fname);
+
+	tree->session->transport->lease.handler	= torture_lease_handler;
+	tree->session->transport->lease.private_data = tree;
+	tree->session->transport->oplock.handler = torture_oplock_handler;
+	tree->session->transport->oplock.private_data = tree;
+
+	for (i = 0; i <= 3 && ret; i++) {
+		ret = test_lease_breaking_compound_logoff_round(tctx,
+								tree,
+								fname,
+								i);
+	}
+
+	smb2_util_unlink(tree, fname);
+	return ret;
+}
+
 static bool test_lease_breaking2(struct torture_context *tctx,
 				 struct smb2_tree *tree)
 {
@@ -6763,6 +6918,8 @@ struct torture_suite *torture_smb2_lease_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "oplock", test_lease_oplock);
 	torture_suite_add_1smb2_test(suite, "multibreak", test_lease_multibreak);
 	torture_suite_add_1smb2_test(suite, "breaking1", test_lease_breaking1);
+	torture_suite_add_1smb2_test(suite, "breaking-compound-logoff",
+				     test_lease_breaking_compound_logoff);
 	torture_suite_add_1smb2_test(suite, "breaking2", test_lease_breaking2);
 	torture_suite_add_1smb2_test(suite, "breaking3", test_lease_breaking3);
 	torture_suite_add_1smb2_test(suite, "v2_breaking3", test_lease_v2_breaking3);
