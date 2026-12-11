@@ -16282,6 +16282,10 @@ static struct {
 		.fn    = run_messaging_read4,
 	},
 	{
+		.name  = "LOCAL-MESSAGING-READ5",
+		.fn    = run_messaging_read5,
+	},
+	{
 		.name  = "LOCAL-MESSAGING-FDPASS1",
 		.fn    = run_messaging_fdpass1,
 	},
