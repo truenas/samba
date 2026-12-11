@@ -1395,6 +1395,13 @@ static void messaging_dispatch_rec(struct messaging_context *msg_ctx,
 			msg_ctx, rec->src, rec->dest, rec->msg_type,
 			&iov, 1, fds, rec->num_fds);
 		if (ret == 0) {
+			/*
+			 * The posted message has the fds now, don't let
+			 * messages_dgm.c close them.
+			 */
+			for (i=0; i<rec->num_fds; i++) {
+				rec->fds[i] = -1;
+			}
 			return;
 		}
 	}

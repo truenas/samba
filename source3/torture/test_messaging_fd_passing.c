@@ -395,3 +395,167 @@ bool run_messaging_fdpass2b(int dummy)
 {
 	return run_messaging_fdpass2_int(dummy, 0);
 }
+
+/**
+ * test fdpass3:
+ *
+ * As fdpass2, but the child gets the message while it waits in a nested
+ * event context that does not want it. messaging_dispatch_rec() posts
+ * the message to the main event context, where the child reads it and
+ * uses the fds.
+ */
+
+static bool fdpass3_nested_filter(struct messaging_rec *rec,
+				  void *private_data)
+{
+	bool *seen = (bool *)private_data;
+
+	if (rec->msg_type == MSG_TORTURE_FDPASS2) {
+		*seen = true;
+	}
+
+	/* Leave the message to the main event context */
+	return false;
+}
+
+static bool fdpass3_child(int ready_fd)
+{
+	struct tevent_context *ev = NULL;
+	struct tevent_context *nested_ev = NULL;
+	struct messaging_context *msg_ctx = NULL;
+	TALLOC_CTX *frame = talloc_stackframe();
+	bool retval = false;
+	bool seen = false;
+	uint8_t c = 1;
+	struct tevent_req *subreq = NULL;
+	struct tevent_req *nested_req = NULL;
+	int ret;
+	ssize_t bytes;
+	int up_fd, down_fd;
+	struct messaging_rec *rec;
+	bool ok;
+
+	ev = samba_tevent_context_init(frame);
+	if (ev == NULL) {
+		fprintf(stderr, "child: tevent_context_init failed\n");
+		goto done;
+	}
+
+	msg_ctx = messaging_init(ev, ev);
+	if (msg_ctx == NULL) {
+		fprintf(stderr, "child: messaging_init failed\n");
+		goto done;
+	}
+
+	subreq = messaging_filtered_read_send(frame, /* TALLOC_CTX */
+					      ev, msg_ctx,
+					      fdpass2_filter, NULL);
+	if (subreq == NULL) {
+		fprintf(stderr, "child: messaging_filtered_read_send failed\n");
+		goto done;
+	}
+
+	nested_ev = samba_tevent_context_init(frame);
+	if (nested_ev == NULL) {
+		fprintf(stderr, "child: tevent_context_init failed\n");
+		goto done;
+	}
+
+	nested_req = messaging_filtered_read_send(frame, /* TALLOC_CTX */
+						  nested_ev, msg_ctx,
+						  fdpass3_nested_filter,
+						  &seen);
+	if (nested_req == NULL) {
+		fprintf(stderr, "child: messaging_filtered_read_send failed\n");
+		goto done;
+	}
+
+	/* Tell the parent we are ready to receive messages. */
+	bytes = write(ready_fd, &c, 1);
+	if (bytes != 1) {
+		perror("child: failed to write to ready_fd");
+		goto done;
+	}
+
+	while (!seen) {
+		ret = tevent_loop_once(nested_ev);
+		if (ret != 0) {
+			fprintf(stderr, "child: tevent_loop_once failed\n");
+			goto done;
+		}
+	}
+	TALLOC_FREE(nested_req);
+	TALLOC_FREE(nested_ev);
+
+	ok = tevent_req_poll(subreq, ev);
+	if (!ok) {
+		fprintf(stderr, "child: tevent_req_poll failed\n");
+		goto done;
+	}
+
+	ret = messaging_filtered_read_recv(subreq, frame, &rec);
+	TALLOC_FREE(subreq);
+	if (ret != 0) {
+		fprintf(stderr, "child: messaging_filtered_read_recv failed\n");
+		goto done;
+	}
+
+	SMB_ASSERT(rec->num_fds == 2);
+
+	/* Tell the parent we are done. */
+	bytes = write(ready_fd, &c, 1);
+	if (bytes != 1) {
+		perror("child: failed to write to ready_fd");
+		goto done;
+	}
+
+	up_fd = rec->fds[0];
+	down_fd = rec->fds[1];
+
+	bytes = read(up_fd, &c, 1);
+	if (bytes != 1) {
+		perror("child: read from up_fd failed");
+		goto done;
+	}
+
+	bytes = write(down_fd, &c, 1);
+	if (bytes != 1) {
+		perror("child: write to down_fd failed");
+		goto done;
+	}
+
+	printf("child: done\n");
+
+	retval = true;
+
+done:
+	TALLOC_FREE(frame);
+	return retval;
+}
+
+bool run_messaging_fdpass3(int dummy)
+{
+	bool retval = false;
+	pid_t child_pid;
+	int ready_pipe[2];
+	int ret;
+
+	ret = pipe(ready_pipe);
+	if (ret != 0) {
+		perror("parent: pipe failed for ready_pipe");
+		return retval;
+	}
+
+	child_pid = fork();
+	if (child_pid == -1) {
+		perror("fork failed");
+	} else if (child_pid == 0) {
+		close(ready_pipe[0]);
+		retval = fdpass3_child(ready_pipe[1]);
+	} else {
+		close(ready_pipe[1]);
+		retval = fdpass2_parent(child_pid, ready_pipe[0], 0);
+	}
+
+	return retval;
+}
