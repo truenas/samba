@@ -210,6 +210,14 @@ static void exit_server_common(enum server_exit_reason how,
 	 * because smbd_msg_ctx is not a talloc child of smbd_server_conn.
 	 */
 	if (client != NULL) {
+		if (client->sconn != NULL) {
+			/*
+			 * TrueNAS: the truenas_ros reactors can still send
+			 * from memory of sconn, such as its io memory pool.
+			 * They stop and end before sconn->ros_owner goes.
+			 */
+			TALLOC_FREE(client->sconn->ros_owner);
+		}
 		TALLOC_FREE(client->sconn);
 	}
 	sconn = NULL;

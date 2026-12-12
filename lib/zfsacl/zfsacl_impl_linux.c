@@ -190,15 +190,16 @@ bool zfsacl_create_aclentry(zfsacl_t _acl, int _idx, zfsacl_entry_t *_pentry)
 	acl_size = _acl->aclbuf_size;
 
 	if (new_size != 0) {
-		size_t *paclsize = NULL;
-		zfsacl_t _tmp = realloc(_acl->aclbuf, new_size);
-		if (_tmp == NULL) {
+		uint *tmp = realloc(_acl->aclbuf, new_size);
+		if (tmp == NULL) {
 			errno = ENOMEM;
 			return false;
 		}
+		memset((char *)tmp + acl_size, 0, new_size - acl_size);
+		_acl->aclbuf = tmp;
 		_acl->aclbuf_size = new_size;
-		assert(new_size == (acl_size + ACE4_SZ));
-		memset(_acl->aclbuf + (new_size - ACE4_SZ), 0, ACE4_SZ);
+		z = ACL4BUF_TO_ACES(_acl->aclbuf);
+		acl_size = new_size;
 	}
 
 	if (_idx == ZFSACL_APPEND_ENTRY) {

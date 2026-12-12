@@ -94,6 +94,11 @@ struct tn_smbros_event {
         uint32_t flags;
         uint32_t status;
         uint64_t tag;
+        /**
+         * In a SENT event, this is the offset in the byte stream after the last
+         * byte of the PDU or 0 if the reactor did not start to send it.
+         */
+        uint64_t sent_end;
 };
 
 /**
@@ -224,6 +229,22 @@ uint16_t tn_smbros_conn_register_self(const struct tn_smbros_conn *conn,
                                       int *err);
 
 /**
+ * Set `*acked` to the offset in the byte stream of `conn` up to which the
+ * peer acknowledged the bytes. The count is exact also while a send runs.
+ * `sock` is the socket that the caller gave to `tn_smbros_adopt()`. Any
+ * thread can call this. Returns 0, `EOPNOTSUPP` if `sock` is not a TCP socket, or the
+ * errno of `getsockopt()`.
+ *
+ * # Safety
+ *
+ * `conn` is a live connection from `tn_smbros_adopt()`. `acked` is
+ * writable.
+ */
+int tn_smbros_conn_acked(const struct tn_smbros_conn *conn,
+                         int sock,
+                         uint64_t *acked);
+
+/**
  * Make the context of the process. Use one per process. NULL on failure,
  * with errno set.
  */
@@ -307,7 +328,10 @@ bool tn_smbros_next(struct tn_smbros_ctx *ctx,
  * than `lend_min`. The reactor sends the others from the caller's memory.
  * The call sets `*lent` to true if there are any. If so, the caller keeps
  * those vectors valid and unchanged until `tn_smbros_next()` returns
- * `TN_SMBROS_SENT` with `sent_cookie`. Returns 0 or an errno.
+ * `TN_SMBROS_SENT` with `sent_cookie`. A `lend_min` of 0 lends every
+ * vector. The reactor then ends its send after the PDU and does not send it
+ * zero-copy, so that `TN_SMBROS_SENT` comes as soon as the kernel has the
+ * PDU. Returns 0 or an errno.
  *
  * # Safety
  *

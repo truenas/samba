@@ -996,6 +996,20 @@ if python3 -c "import os; os.getxattr('/tank/acl', 'system.nfs4_acl_xdr')" 2>/de
     echo "ERROR: truenas.acl with vfs_fruit FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
   fi
 
+  # smbtest may not read the ACL of this fixture: root owns it, and its ACL
+  # is owner@ with full control only.
+  MFIX=/tank/acl/mxacfix
+  : > "$MFIX"; chown root:root "$MFIX"
+  python3 -c 'import os, struct, sys; os.setxattr(sys.argv[1], "system.nfs4_acl_xdr", struct.pack(">7I", 0, 1, 0, 0, 1, 0x1f01ff, 1))' "$MFIX"
+  if tn_torture //127.0.0.1/zacl -U 'smbtest%testpass123' \
+       --option='torture:acl_nfs4=yes' --option='torture:acl_mxac_fixture=mxacfix' \
+       truenas.acl.mxac_no_read_acl; then
+    echo "truenas.acl.mxac_no_read_acl PASSED"
+  else
+    echo "ERROR: truenas.acl.mxac_no_read_acl FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+  fi
+  rm -f "$MFIX"
+
   # ---- On-disk fixtures (truenas_pyos). ixnas reports WRITE_ACL/WRITE_OWNER as
   # stored on owner@, group@, everyone@ and named entries: truenas_setfacl lays
   # down a fixture carrying them on disk; truenas.acl.fixture_scope checks the

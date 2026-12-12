@@ -44,8 +44,17 @@
  * data. The reactor copies smaller vectors. Only replies have such large
  * vectors. smbd_smb2_request_destructor() does not free lent memory before
  * TN_SMBROS_SENT.
+ *
+ * smbd lends every break with a lend_min of 0. The reactor then ends its
+ * send with the break so that TN_SMBROS_SENT tells where the break ends as
+ * soon as the kernel has it.
  */
 #define SMBD_SMB2_ROS_LEND_MIN (64 * 1024)
+
+static size_t smbd_smb2_ros_lend_min(const struct smbd_smb2_send_queue *e)
+{
+	return (e->ack.req != NULL) ? 0 : SMBD_SMB2_ROS_LEND_MIN;
+}
 
 /* A reactor reads at most this many PDUs ahead of smbd. */
 #define SMBD_SMB2_ROS_MAX_IN_FLIGHT 16
@@ -164,9 +173,11 @@ NTSTATUS smbd_smb2_ros_incoming(struct smbXsrv_connection *xconn,
 
 /*
  * The reactor no longer uses the memory of e. Remove e from the send queue
- * as smbd_smb2_advance_send_queue() does.
+ * as smbd_smb2_advance_send_queue() does. sent_end is the offset in the byte
+ * stream after e or 0 if the reactor did not send e.
  */
-static void smbd_smb2_ros_sent(struct smbd_smb2_send_queue *e)
+static void smbd_smb2_ros_sent(struct smbd_smb2_send_queue *e,
+			       uint64_t sent_end)
 {
 	struct smbXsrv_connection *xconn = e->ros.xconn;
 
@@ -182,9 +193,12 @@ static void smbd_smb2_ros_sent(struct smbd_smb2_send_queue *e)
 	if (!NT_STATUS_IS_OK(xconn->transport.status)) {
 		/*
 		 * smbXsrv_connection_disconnect_transport() already removed e
-		 * from the send queue.
+		 * from the send queue. The request of a failed break frees e
+		 * itself.
 		 */
-		talloc_free(e->mem_ctx);
+		if (e->ack.req == NULL) {
+			talloc_free(e->mem_ctx);
+		}
 		return;
 	}
 
@@ -196,7 +210,14 @@ static void smbd_smb2_ros_sent(struct smbd_smb2_send_queue *e)
 		return;
 	}
 
-	e->ack.required_acked_bytes = e->ros.acked_bytes;
+	if (sent_end == 0) {
+		/* e never counts as acked because its connection ends. */
+		e->ack.required_acked_bytes = UINT64_MAX;
+	} else if (sent_end > xconn->ack.ros_acked) {
+		e->ack.required_acked_bytes = sent_end - xconn->ack.ros_acked;
+	} else {
+		e->ack.required_acked_bytes = 0;
+	}
 	DLIST_ADD_END(xconn->ack.queue, e);
 }
 
@@ -250,7 +271,8 @@ static void smbd_smb2_ros_handler(struct tevent_context *ev,
 
 		if (e.kind == TN_SMBROS_SENT) {
 			smbd_smb2_ros_sent(
-				(struct smbd_smb2_send_queue *)(uintptr_t)e.cookie);
+				(struct smbd_smb2_send_queue *)(uintptr_t)e.cookie,
+				e.sent_end);
 			continue;
 		}
 
@@ -992,7 +1014,7 @@ static int smbd_smb2_ros_send_sealed(struct smbXsrv_connection *xconn,
 	return tn_smbsrv_send_sealed(xconn->smb2.ros.conn,
 				     e->vector,
 				     e->count,
-				     SMBD_SMB2_ROS_LEND_MIN,
+				     smbd_smb2_ros_lend_min(e),
 				     (uint64_t)(uintptr_t)e,
 				     lent,
 				     encrypt,
@@ -1237,7 +1259,7 @@ int smbd_smb2_ros_send(struct smbXsrv_connection *xconn,
 	return tn_smbros_send(xconn->smb2.ros.conn,
 			      e->vector,
 			      e->count,
-			      SMBD_SMB2_ROS_LEND_MIN,
+			      smbd_smb2_ros_lend_min(e),
 			      (uint64_t)(uintptr_t)e,
 			      lent);
 }

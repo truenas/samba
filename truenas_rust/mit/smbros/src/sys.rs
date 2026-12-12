@@ -130,3 +130,57 @@ pub(crate) fn register_personality(ring_fd: c_int) -> c_int {
         c_int::try_from(rc).unwrap_or(-libc::EINVAL)
     }
 }
+
+/// The bytes of the TCP socket `sock` that the peer acknowledged.
+///
+/// # Errors
+///
+/// The errno of `getsockopt()`, or `EOPNOTSUPP` if the kernel does not
+/// report the count.
+pub(crate) fn tcp_acked(sock: c_int) -> Result<u64, c_int> {
+    // SAFETY: tcp_info is plain data, so zero bytes are a valid value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::tcp_info>();
+    let mut len = libc::socklen_t::try_from(size).unwrap_or(0);
+    // SAFETY: getsockopt writes at most `len` bytes to `info`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    let need = std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked)
+        + std::mem::size_of::<u64>();
+    if usize::try_from(len).unwrap_or(0) < need {
+        return Err(libc::EOPNOTSUPP);
+    }
+    Ok(info.tcpi_bytes_acked)
+}
+
+/// The bytes that went into the TCP socket `sock` so far, or None if `sock`
+/// is not a TCP socket. Nothing may write to `sock` during the call.
+pub(crate) fn tcp_written(sock: c_int) -> Option<u64> {
+    // An ACK between the reads would move bytes from the queue to the acked
+    // count, so the count must be the same before and after the queue.
+    let mut acked = tcp_acked(sock).ok()?;
+    loop {
+        let mut queued: c_int = 0;
+        // SAFETY: TIOCOUTQ writes one int.
+        if unsafe { libc::ioctl(sock, libc::TIOCOUTQ, &raw mut queued) } != 0 {
+            return None;
+        }
+        let again = tcp_acked(sock).ok()?;
+        if again == acked {
+            return Some(acked + u64::try_from(queued).ok()?);
+        }
+        acked = again;
+    }
+}

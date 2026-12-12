@@ -75,6 +75,8 @@ struct vfs_io_uring_config {
 	int async_ops;
 	struct vfs_io_uring_request *queue;
 	struct vfs_io_uring_request *pending;
+	/* TrueNAS: requests that left pending while the kernel had them */
+	size_t orphans;
 
 	/* the batch ops' ring; their completions stay out of fde's */
 	struct io_uring batch;
@@ -157,6 +159,37 @@ static void vfs_io_uring_config_destroy(struct vfs_io_uring_config *config,
 	config->batch_failed = true;
 
 	if (config->uring.ring_fd != -1) {
+		size_t in_kernel = config->orphans;
+		unsigned unsubmitted = io_uring_sq_ready(&config->uring);
+
+		for (cur = config->pending; cur != NULL; cur = cur->next) {
+			in_kernel++;
+		}
+		in_kernel -= MIN(in_kernel, unsubmitted);
+		config->orphans = 0;
+
+		/*
+		 * TrueNAS: the kernel can still write into the buffers of
+		 * the pending requests that it took. Their callers free the
+		 * buffers when the requests fail below.
+		 */
+		while (in_kernel > 0) {
+			struct io_uring_cqe *cqe = NULL;
+			int wret = io_uring_wait_cqe(&config->uring, &cqe);
+
+			if (wret == -EINTR) {
+				continue;
+			}
+			if (wret < 0) {
+				DBG_ERR("io_uring_wait_cqe() failed: %s, "
+					"%zu requests may still run\n",
+					strerror(-wret), in_kernel);
+				break;
+			}
+			io_uring_cqe_seen(&config->uring, cqe);
+			in_kernel--;
+		}
+
 		/* TODO: cancel queued and pending requests */
 		TALLOC_FREE(config->fde);
 		io_uring_queue_exit(&config->uring);
@@ -193,6 +226,8 @@ static int vfs_io_uring_request_state_deny_destructor(struct vfs_io_uring_reques
 	/* remove ourself from any list */
 	DLIST_REMOVE((*cur->list_head), cur);
 	cur->list_head = NULL;
+	/* TrueNAS: the kernel can still write into our buffers */
+	cur->config->orphans += 1;
 
 	/*
 	 * Our state is about to go away,
@@ -1036,6 +1071,9 @@ static int vfs_io_uring_batch_reap(struct vfs_io_uring_config *config,
 				    "off for this connection\n",
 				    strerror(-ret), b->done, b->count);
 			config->batch_failed = true;
+			/* the kernel can still write them */
+			talloc_steal(NULL, config->batch_bufs);
+			config->batch_bufs = NULL;
 			ZERO_STRUCTP(b);
 			errno = -ret;
 			return -1;
@@ -1132,6 +1170,9 @@ static int vfs_io_uring_batch_start(struct vfs_io_uring_config *config,
 				    "off for this connection\n",
 				    strerror(-ret));
 			config->batch_failed = true;
+			/* the kernel can still write them */
+			talloc_steal(NULL, config->batch_bufs);
+			config->batch_bufs = NULL;
 			ZERO_STRUCTP(b);
 			errno = -ret;
 			return -1;
