@@ -170,6 +170,10 @@ impl<S> Reactor<S> {
         if self.sending || self.stopping || self.sendq.is_empty() {
             return;
         }
+        // This is the offset of the first byte of this send because the
+        // previous send is complete.
+        let mut end = self.sent;
+        let mut flush = false;
         let g = &mut self.gather;
         g.reset();
         for _ in 0..MAXOUTS {
@@ -180,17 +184,24 @@ impl<S> Reactor<S> {
             if g.niov + nseg > MAXIOV {
                 break;
             }
-            let Some(o) = self.sendq.pop() else {
+            let Some(mut o) = self.sendq.pop() else {
                 break;
             };
             for s in &o.segs[..nseg] {
                 g.iov[g.niov] = *s;
                 g.niov += 1;
                 g.total += s.iov_len;
+                end += s.iov_len as u64;
             }
+            o.end = end;
+            flush = o.flush;
             g.outs.push(o);
+            if flush {
+                break;
+            }
         }
-        if self.zc_on
+        if !flush
+            && self.zc_on
             && self.gather.total >= self.cfg.zc_min
             && self.zc_pinned + self.gather.total <= self.cfg.zc_max_pinned
             && let Some(z) = self.zc_gather()
@@ -267,6 +278,7 @@ impl<S> Reactor<S> {
             return;
         }
         let n = res.unsigned_abs() as usize;
+        self.sent += n as u64;
         let g = &mut self.gather;
         g.sent += n;
         if g.sent < g.total && !self.stopping {
@@ -339,6 +351,7 @@ impl<S> Reactor<S> {
             return;
         }
         let n = res.unsigned_abs() as usize;
+        self.sent += n as u64;
         g.sent += n;
         if g.sent < g.total && !self.stopping && n > 0 {
             g.advance(n);

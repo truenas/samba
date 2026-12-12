@@ -385,6 +385,12 @@ struct smbXsrv_connection {
 	struct {
 		bool force_unacked_timeout;
 		uint64_t unacked_bytes;
+		/*
+		 * TrueNAS: smbd knows that the client acked the byte stream
+		 * of a truenas_ros connection up to this offset. Such a
+		 * connection does not use unacked_bytes.
+		 */
+		uint64_t ros_acked;
 		uint32_t rto_usecs;
 		struct tevent_req *checker_subreq;
 		struct smbd_smb2_send_queue *queue;
@@ -653,12 +659,15 @@ struct smbd_smb2_send_queue {
 
 	/*
 	 * TrueNAS: if lent is true, a reactor sends from this memory
-	 * until TN_SMBROS_SENT. acked_bytes is xconn->ack.unacked_bytes after
-	 * this entry.
+	 * until TN_SMBROS_SENT.
 	 */
 	struct {
 		bool lent;
-		uint64_t acked_bytes;
+		/*
+		 * A check of the acks found that the timeout of this lent
+		 * break expired.
+		 */
+		bool expired;
 		/*
 		 * The connection of a lent entry. NULL after smbd frees the
 		 * owner of the entry.

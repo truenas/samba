@@ -51,8 +51,8 @@ pub mod ffi {
         tn_smbros_buf_release,
     };
     pub use crate::conn::{
-        tn_smbros_adopt, tn_smbros_close, tn_smbros_conn_register_self,
-        tn_smbros_conn_root,
+        tn_smbros_adopt, tn_smbros_close, tn_smbros_conn_acked,
+        tn_smbros_conn_register_self, tn_smbros_conn_root,
     };
     pub use crate::ctx::{
         TN_SMBROS_CLOSED, TN_SMBROS_PDU, TN_SMBROS_SENT, tn_smbros_ctx_ack,

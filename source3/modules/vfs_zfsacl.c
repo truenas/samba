@@ -339,7 +339,7 @@ static int get_zfsacl(TALLOC_CTX *mem_ctx,
 	}
 
 	*outbuf = acebuf;
-	return naces;
+	return rv;
 }
 
 static int fget_zfsacl(TALLOC_CTX *mem_ctx,
@@ -412,7 +412,7 @@ static int fget_zfsacl(TALLOC_CTX *mem_ctx,
 	}
 
 	*outbuf = acebuf;
-	return naces;
+	return rv;
 }
 
 static NTSTATUS zfsacl_fget_nt_acl(struct vfs_handle_struct *handle,

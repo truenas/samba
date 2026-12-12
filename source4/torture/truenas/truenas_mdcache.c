@@ -41,6 +41,8 @@
 #define MDC_IDLE	2	/* seconds */
 #define ABE_DIR		"truenas_mdcache_abe"
 #define ONE_DIR		"truenas_mdcache_one"
+#define RA_DIR		"truenas_mdcache_ra"
+#define RA_FILES	100
 
 /* Set the idle timeout unless it is 0, and get the table size and entries */
 static NTSTATUS mdc_fsctl(struct torture_context *tctx,
@@ -637,6 +639,122 @@ done:
 	return ret;
 }
 
+/*
+ * A listing stats the names of its next windows ahead. Every file that the
+ * first small reply does not list grows after that reply. The later replies
+ * must show the new size. The entry that did not fit into the first reply
+ * keeps its stat, as upstream.
+ */
+static bool test_truenas_mdcache_readahead(struct torture_context *tctx,
+					   struct smb2_tree *tree)
+{
+	struct smb2_handle h = {{0}};
+	struct smb2_handle fh = {{0}};
+	struct smb2_find f;
+	union smb_search_data *d = NULL;
+	uint8_t data[4000] = { 0 };
+	bool listed[RA_FILES] = { false };
+	uint32_t slots = 0, count = 0;
+	unsigned int n = 0, i, stale = 0;
+	NTSTATUS status;
+	bool ret = true;
+	int k;
+
+	smb2_deltree(tree, RA_DIR);
+	status = torture_smb2_testdir(tree, RA_DIR, &h);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"create directory");
+	for (k = 0; k < RA_FILES; k++) {
+		const char *fname =
+			talloc_asprintf(tctx, RA_DIR "\\f%03d", k);
+
+		status = torture_smb2_testfile(tree, fname, &fh);
+		torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+						"create file");
+		status = smb2_util_write(tree, fh, data, 0, 100);
+		smb2_util_close(tree, fh);
+		torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+						"write 100 bytes");
+	}
+
+	/* A first listing fills the metadata cache. */
+	torture_assert_goto(tctx, mdc_find_all(tctx, tree, h, "*", &d, &n),
+			    ret, done, "first listing");
+	status = mdc_fsctl(tctx, tree, h, 0, &slots, &count);
+	if (mdc_no_fsctl(status)) {
+		torture_skip_goto(tctx, done,
+				  "smbd:FSCTL_SMBTORTURE is not enabled\n");
+	}
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"FSCTL_SMBTORTURE_MDCACHE");
+	if (count == 0) {
+		torture_skip_goto(tctx, done, "nothing fills the metadata "
+				  "cache on this share\n");
+	}
+
+	ZERO_STRUCT(f);
+	f.in.file.handle = h;
+	f.in.pattern = "*";
+	f.in.level = SMB2_FIND_ID_BOTH_DIRECTORY_INFO;
+	f.in.continue_flags = SMB2_CONTINUE_FLAG_RESTART;
+	f.in.max_response_size = 1024;
+	status = smb2_find_level(tree, tctx, &f, &n, &d);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"first small reply");
+	for (i = 0; i < n; i++) {
+		const char *name = d[i].id_both_directory_info.name.s;
+
+		if (name[0] == 'f') {
+			listed[atoi(name + 1) % RA_FILES] = true;
+		}
+	}
+
+	for (k = 0; k < RA_FILES; k++) {
+		const char *fname =
+			talloc_asprintf(tctx, RA_DIR "\\f%03d", k);
+
+		if (listed[k]) {
+			continue;
+		}
+		status = torture_smb2_testfile(tree, fname, &fh);
+		torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+						"open file");
+		status = smb2_util_write(tree, fh, data, 0, sizeof(data));
+		smb2_util_close(tree, fh);
+		torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+						"grow file");
+	}
+
+	f.in.continue_flags = 0;
+	while (true) {
+		status = smb2_find_level(tree, tctx, &f, &n, &d);
+		if (NT_STATUS_EQUAL(status, STATUS_NO_MORE_FILES) || (n == 0)) {
+			break;
+		}
+		torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+						"later reply");
+		for (i = 0; i < n; i++) {
+			const char *name = d[i].id_both_directory_info.name.s;
+
+			if ((name[0] == 'f') &&
+			    (d[i].id_both_directory_info.size !=
+			     sizeof(data))) {
+				torture_comment(tctx, "%s has its old size\n",
+						name);
+				stale++;
+			}
+		}
+	}
+	torture_assert_goto(tctx, stale <= 1, ret, done,
+			    talloc_asprintf(tctx, "%u entries listed with "
+					    "their old size", stale));
+
+done:
+	smb2_util_close(tree, h);
+	smb2_deltree(tree, RA_DIR);
+	return ret;
+}
+
 void torture_truenas_mdcache_suite(struct torture_suite *suite)
 {
 	struct torture_suite *mdcache = torture_suite_create(suite, "mdcache");
@@ -651,6 +769,8 @@ void torture_truenas_mdcache_suite(struct torture_suite *suite)
 				     test_truenas_mdcache_abe);
 	torture_suite_add_1smb2_test(mdcache, "one_name",
 				     test_truenas_mdcache_one_name);
+	torture_suite_add_1smb2_test(mdcache, "readahead",
+				     test_truenas_mdcache_readahead);
 
 	torture_suite_add_suite(suite, mdcache);
 }
