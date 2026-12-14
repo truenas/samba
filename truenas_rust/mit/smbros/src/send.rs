@@ -39,7 +39,7 @@ pub unsafe fn iov_of<'a>(
 }
 
 /// An out for `iov`, from the free list of `r` unless the owner frees it.
-/// None without memory.
+/// A `lend_min` of 0 also sets `flush`. None without memory.
 ///
 /// # Safety
 ///
@@ -55,7 +55,11 @@ pub unsafe fn make_out(
         _ => try_box(Out::new)?,
     };
     // SAFETY: as the caller says.
-    unsafe { o.fill(iov, lend_min, r.map(|r| &mut r.blocks)) }.then_some(o)
+    if !unsafe { o.fill(iov, lend_min, r.map(|r| &mut r.blocks)) } {
+        return None;
+    }
+    o.flush = lend_min == 0;
+    Some(o)
 }
 
 /// Queue `o` on `c`. `r` is the reactor of `c` if the caller runs on it.
@@ -89,7 +93,10 @@ pub fn drop_foreign(hub: &Hub, mut o: Box<Out>) {
 /// than `lend_min`. The reactor sends the others from the caller's memory.
 /// The call sets `*lent` to true if there are any. If so, the caller keeps
 /// those vectors valid and unchanged until `tn_smbros_next()` returns
-/// `TN_SMBROS_SENT` with `sent_cookie`. Returns 0 or an errno.
+/// `TN_SMBROS_SENT` with `sent_cookie`. A `lend_min` of 0 lends every
+/// vector. The reactor then ends its send after the PDU and does not send it
+/// zero-copy, so that `TN_SMBROS_SENT` comes as soon as the kernel has the
+/// PDU. Returns 0 or an errno.
 ///
 /// # Safety
 ///

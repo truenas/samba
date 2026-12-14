@@ -717,7 +717,9 @@ static struct tevent_req *smbd_smb2_tdis_send(TALLOC_CTX *mem_ctx,
 				continue;
 			}
 
-			if (preq->subreq != NULL) {
+			if (preq->subreq != NULL &&
+			    tevent_req_is_in_progress(preq->subreq))
+			{
 				tevent_req_cancel(preq->subreq);
 			}
 

@@ -45,6 +45,9 @@ pub struct Conn {
     pub(crate) ret: Stack,
     closed_ev: UnsafeCell<Node>,
     pub(crate) closed_err: AtomicI32,
+    /// The bytes that went into the socket before the reactor, or None if
+    /// the socket is not TCP.
+    base: Option<u64>,
     /// A forced file I/O of `force_min` bytes or more gets `IOSQE_ASYNC`.
     pub force_read: bool,
     pub force_write: bool,
@@ -242,6 +245,8 @@ pub unsafe extern "C" fn tn_smbros_adopt(
     if sock < 0 {
         return fail(libc::EBADF);
     }
+    // Neither the caller nor the reactor thread writes to the socket yet.
+    let base = sys::tcp_written(sock);
     // SAFETY: the caller passes a live context.
     let ctx = unsafe { &*ctx };
     ctx.reap_done();
@@ -272,6 +277,7 @@ pub unsafe extern "C" fn tn_smbros_adopt(
         ret: Stack::new(),
         closed_ev: UnsafeCell::new(Node::new(EV_CLOSED)),
         closed_err: AtomicI32::new(0),
+        base,
         // One floor applies to both classes.
         force_read: async_read_min != usize::MAX,
         force_write: async_write_min != usize::MAX,
@@ -396,4 +402,35 @@ pub unsafe extern "C" fn tn_smbros_conn_register_self(
         unsafe { err.write(if id < 0 { -id } else { libc::EIO }) };
     }
     0
+}
+
+/// Set `*acked` to the offset in the byte stream of `conn` up to which the
+/// peer acknowledged the bytes. The count is exact also while a send runs.
+/// `sock` is the socket that the caller gave to `tn_smbros_adopt()`. Any
+/// thread can call this. Returns 0, `EOPNOTSUPP` if `sock` is not a TCP socket, or the
+/// errno of `getsockopt()`.
+///
+/// # Safety
+///
+/// `conn` is a live connection from `tn_smbros_adopt()`. `acked` is
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_smbros_conn_acked(
+    conn: *const Conn,
+    sock: c_int,
+    acked: *mut u64,
+) -> c_int {
+    // SAFETY: the caller passes a live connection.
+    let conn = unsafe { &*conn };
+    let Some(base) = conn.base else {
+        return libc::EOPNOTSUPP;
+    };
+    match sys::tcp_acked(sock) {
+        Ok(n) => {
+            // SAFETY: the caller passes room for a u64.
+            unsafe { acked.write(n.saturating_sub(base)) };
+            0
+        }
+        Err(e) => e,
+    }
 }
