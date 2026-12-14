@@ -639,8 +639,9 @@ static uint32_t mdcache_abe_ctx(struct connection_struct *conn)
 	}
 
 	if ((abe.next == 0) || (abe.next > UINT16_MAX)) {
-		/* wrapped: no slot may keep an old number */
+		/* wrapped: no slot and no context may keep an old number */
 		mdcache_abe_forget();
+		mdcache_abe_drop_ctxs();
 		abe.next = 1;
 	}
 

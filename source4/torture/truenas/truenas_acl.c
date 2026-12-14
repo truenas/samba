@@ -1003,6 +1003,45 @@ done:
 	return ret;
 }
 
+/*
+ * The user may not read the ACL of the fixture, so smbd cannot compute the
+ * maximal access. An open for FILE_READ_ATTRIBUTES needs no access check and
+ * works. Its MxAc context then carries the error and a MaximalAccess of 0.
+ * The runner lays the fixture down as root with an ACL of owner@ only.
+ */
+static bool test_truenas_acl_mxac_no_read_acl(struct torture_context *tctx,
+					      struct smb2_tree *tree)
+{
+	const char *fname = torture_setting_string(tctx, "acl_mxac_fixture",
+						   NULL);
+	struct smb2_create io;
+	NTSTATUS status;
+
+	if (fname == NULL) {
+		torture_skip(tctx, "needs a fixture that the user may not "
+				   "read the ACL of "
+				   "(--option=torture:acl_mxac_fixture=NAME)");
+	}
+
+	ZERO_STRUCT(io);
+	io.in.desired_access = SEC_FILE_READ_ATTRIBUTE;
+	io.in.share_access = NTCREATEX_SHARE_ACCESS_MASK;
+	io.in.create_disposition = NTCREATEX_DISP_OPEN;
+	io.in.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
+	io.in.query_maximal_access = true;
+	io.in.fname = fname;
+	status = smb2_create(tree, tctx, &io);
+	torture_assert_ntstatus_ok(tctx, status,
+				   "open for FILE_READ_ATTRIBUTES");
+	smb2_util_close(tree, io.out.file.handle);
+
+	torture_assert(tctx, io.out.maximal_access_status != 0,
+		       "the user can read the ACL of the fixture");
+	torture_assert_int_equal(tctx, io.out.maximal_access, 0,
+				 "MaximalAccess");
+	return true;
+}
+
 void torture_truenas_acl_suite(struct torture_suite *suite)
 {
 	struct torture_suite *acl = torture_suite_create(suite, "acl");
@@ -1029,6 +1068,8 @@ void torture_truenas_acl_suite(struct torture_suite *suite)
 				     test_truenas_acl_owner_full_escalate);
 	torture_suite_add_1smb2_test(acl, "group_write_acl_escalate",
 				     test_truenas_acl_group_write_acl_escalate);
+	torture_suite_add_1smb2_test(acl, "mxac_no_read_acl",
+				     test_truenas_acl_mxac_no_read_acl);
 
 	torture_suite_add_suite(suite, acl);
 }

@@ -1933,7 +1933,7 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
 			&state->result->fsp_name->st.st_ex_mtime);
 		if (last_write_time != state->max_access_time) {
 			uint8_t p[8];
-			uint32_t max_access_granted;
+			uint32_t max_access_granted = 0;
 			DATA_BLOB blob = data_blob_const(p, sizeof(p));
 
 			status = smbd_calculate_access_mask_fsp(

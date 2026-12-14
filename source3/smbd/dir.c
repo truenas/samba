@@ -55,6 +55,7 @@ struct dir_prefetch_window {
 	struct file_id *ids;		/* of the stat'ed entries */
 	size_t count;
 	size_t next;
+	uint64_t epoch;			/* mdcache_epoch() of the stats */
 };
 
 struct dir_stat_prefetch {
@@ -1714,8 +1715,56 @@ static void dir_prefetch_stat(struct smb_Dir *dir_hnd,
 		dir_hnd->prefetch.batch = 0;
 		return;
 	}
+	w->epoch = mdcache_epoch(dir_hnd->conn);
 	dir_prefetch_inflight.hnd = dir_hnd;
 	dir_prefetch_inflight.win = w;
+}
+
+/*
+ * The stats of w are from an earlier request, so stat the entries that
+ * did not go out yet again. An entry without a stat gets one by name.
+ */
+static void dir_prefetch_restat(struct smb_Dir *dir_hnd,
+				struct dir_prefetch_window *w)
+{
+	struct vfs_attr_entry *ents = &w->ents[w->next];
+	size_t count = w->count - w->next;
+	size_t i;
+	int ret;
+
+	if (dir_prefetch_inflight.win != NULL) {
+		dir_prefetch_wait(dir_prefetch_inflight.hnd,
+				  dir_prefetch_inflight.win);
+	}
+	for (i = 0; i < count; i++) {
+		ents[i].got = 0;
+	}
+	w->epoch = mdcache_epoch(dir_hnd->conn);
+	ret = SMB_VFS_BATCH_ATTR_SUBMIT(dir_hnd->conn,
+					dir_hnd->fsp,
+					ents,
+					count,
+					VFS_ATTR_STAT);
+	if (ret == 0) {
+		ret = SMB_VFS_BATCH_ATTR_WAIT(dir_hnd->conn,
+					      dir_hnd->fsp,
+					      ents,
+					      count);
+	}
+	if (ret == -1) {
+		DBG_NOTICE("stating %zu entries of %s again failed: %s\n",
+			   count,
+			   fsp_str_dbg(dir_hnd->fsp),
+			   strerror(errno));
+	}
+	for (i = w->next; i < w->count; i++) {
+		if (!(w->ents[i].got & VFS_ATTR_STAT)) {
+			continue;
+		}
+		w->ids[i] = vfs_file_id_from_sbuf(dir_hnd->conn,
+						  &w->ents[i].st);
+		mdcache_inode_prefetch(&w->ids[i]);
+	}
 }
 
 /*
@@ -1761,7 +1810,13 @@ static const char *dir_prefetch_pop(struct smb_Dir *dir_hnd,
 {
 	struct dir_stat_prefetch *p = &dir_hnd->prefetch;
 	struct dir_prefetch_window *w = &p->win[p->cur];
-	size_t i = w->next++;
+	size_t i;
+
+	if ((p->batch != 0) &&
+	    (w->epoch != mdcache_epoch(dir_hnd->conn))) {
+		dir_prefetch_restat(dir_hnd, w);
+	}
+	i = w->next++;
 
 	p->cur_st = (w->ents[i].got & VFS_ATTR_STAT) ? &w->ents[i].st : NULL;
 	p->cur_id = (w->ents[i].got & VFS_ATTR_STAT) ? &w->ids[i] : NULL;

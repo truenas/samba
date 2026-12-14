@@ -397,8 +397,7 @@ static int smbd_smb2_request_destructor(struct smbd_smb2_request *req)
 	if (e->ros.lent) {
 		/*
 		 * TrueNAS: a reactor can still send from this memory.
-		 * Keep it apart from the connection until TN_SMBROS_SENT. Only
-		 * replies are large enough to lend.
+		 * Keep it apart from the connection until TN_SMBROS_SENT.
 		 */
 		if (e->ros.xconn != NULL) {
 			talloc_steal(NULL, e->mem_ctx);
@@ -1370,6 +1369,33 @@ static NTSTATUS smbXsrv_connection_get_acked_bytes(struct smbXsrv_connection *xc
 		return NT_STATUS_OK;
 	}
 
+	if (xconn->smb2.ros.conn != NULL) {
+		uint64_t acked = 0;
+		int ret;
+
+		/*
+		 * TrueNAS: the send queue does not tell how far the client
+		 * acked because a reactor counts the bytes that the kernel
+		 * took only when a whole send completes. The kernel counts
+		 * the acked bytes exactly.
+		 */
+		ret = tn_smbros_conn_acked(xconn->smb2.ros.conn,
+					   xconn->transport.sock,
+					   &acked);
+		if (ret != 0) {
+			NTSTATUS status = map_nt_error_from_unix(ret);
+			DBG_ERR("Failed to get the acked bytes - "
+				"errno %d (%s) - %s\n",
+				ret, strerror(ret), nt_errstr(status));
+			return status;
+		}
+		if (acked > xconn->ack.ros_acked) {
+			*_acked_bytes = acked - xconn->ack.ros_acked;
+			xconn->ack.ros_acked = acked;
+		}
+		return NT_STATUS_OK;
+	}
+
 #ifdef __IOCTL_SEND_QUEUE_SIZE_OPCODE
 	{
 		int value = 0;
@@ -1405,22 +1431,6 @@ static NTSTATUS smbXsrv_connection_get_acked_bytes(struct smbXsrv_connection *xc
 	}
 #endif
 	if (xconn->ack.unacked_bytes == 0) {
-		xconn->ack.unacked_bytes = unacked_bytes;
-		return NT_STATUS_OK;
-	}
-
-	if (xconn->ack.unacked_bytes < unacked_bytes &&
-	    xconn->smb2.ros.conn != NULL)
-	{
-		/*
-		 * TrueNAS: smbd counts a PDU when it passes it to the
-		 * truenas_ros reactor, which writes it to the socket
-		 * later. So the kernel can get bytes after the count was
-		 * set to its send queue, at the start of a pending break
-		 * cycle or at the last check. The reactor also writes
-		 * interim responses of its own. That is no error: nothing
-		 * more was acked, count from here.
-		 */
 		xconn->ack.unacked_bytes = unacked_bytes;
 		return NT_STATUS_OK;
 	}
@@ -1477,6 +1487,15 @@ static NTSTATUS smbd_smb2_send_queue_ack_bytes(struct smbd_smb2_send_queue **que
 		e->ack.required_acked_bytes -= acked_bytes;
 
 		expired = timeval_expired(&e->ack.timeout);
+		if (expired && e->ros.lent && !e->ros.expired) {
+			/*
+			 * TrueNAS: the timeout of a lent break counts only at
+			 * the next check because this check can come before
+			 * smbd takes its TN_SMBROS_SENT.
+			 */
+			e->ros.expired = true;
+			continue;
+		}
 		if (expired) {
 			return NT_STATUS_IO_TIMEOUT;
 		}
@@ -1611,11 +1630,17 @@ static NTSTATUS smbXsrv_client_pending_breaks_updated(struct smbXsrv_client *cli
 		 * within smbXsrv_connection_get_acked_bytes()
 		 * to the current value in the kernel
 		 * send queue.
+		 *
+		 * TrueNAS: a reactor connection counts acks from a fixed
+		 * offset, so it needs no reset.
 		 */
-		xconn->ack.unacked_bytes = 0;
-		status = smbXsrv_connection_get_acked_bytes(xconn, &acked_bytes);
-		if (!NT_STATUS_IS_OK(status)) {
-			return status;
+		if (xconn->smb2.ros.conn == NULL) {
+			xconn->ack.unacked_bytes = 0;
+			status = smbXsrv_connection_get_acked_bytes(xconn,
+								    &acked_bytes);
+			if (!NT_STATUS_IS_OK(status)) {
+				return status;
+			}
 		}
 
 		/*
@@ -2661,7 +2686,7 @@ static NTSTATUS smbd_smb2_request_process_cancel(struct smbd_smb2_request *req)
 		}
 	}
 
-	if (cur && cur->subreq) {
+	if (cur && cur->subreq && tevent_req_is_in_progress(cur->subreq)) {
 		inhdr = SMBD_SMB2_IN_HDR_PTR(cur);
 		DEBUG(10,("smbd_smb2_request_process_cancel: attempting to "
 			"cancel opcode[%s] mid %llu\n",
@@ -4453,8 +4478,32 @@ struct smbd_smb2_break_state {
 	struct smbd_smb2_send_queue queue_entry;
 	uint8_t nbt_hdr[NBT_HDR_SIZE];
 	uint8_t hdr[SMB2_HDR_BODY];
+	/*
+	 * TrueNAS: a reactor can still send the body after the caller freed
+	 * its own copy.
+	 */
+	uint8_t body[0x2C];
 	struct iovec vector[1+SMBD_SMB2_NUM_IOV_PER_REQ];
 };
+
+static int smbd_smb2_break_state_destructor(
+	struct smbd_smb2_break_state *state)
+{
+	struct smbd_smb2_send_queue *e = &state->queue_entry;
+
+	if (e->ros.lent) {
+		/*
+		 * TrueNAS: a reactor can still send from this memory until
+		 * TN_SMBROS_SENT.
+		 */
+		if (e->ros.xconn != NULL) {
+			talloc_steal(NULL, state);
+			e->ros.xconn = NULL;
+		}
+		return -1;
+	}
+	return 0;
+}
 
 static struct tevent_req *smbd_smb2_break_send(TALLOC_CTX *mem_ctx,
 					       struct tevent_context *ev,
@@ -4473,9 +4522,16 @@ static struct tevent_req *smbd_smb2_break_send(TALLOC_CTX *mem_ctx,
 	if (req == NULL) {
 		return NULL;
 	}
+	talloc_set_destructor(state, smbd_smb2_break_state_destructor);
 
 	state->req = req;
 	tevent_req_defer_callback(req, ev);
+
+	if (body_len > sizeof(state->body)) {
+		tevent_req_nterror(req, NT_STATUS_INVALID_PARAMETER_MIX);
+		return tevent_req_post(req, ev);
+	}
+	memcpy(state->body, body, body_len);
 
 	SIVAL(state->hdr, 0,				SMB2_MAGIC);
 	SSVAL(state->hdr, SMB2_HDR_LENGTH,		SMB2_HDR_BODY);
@@ -4507,7 +4563,7 @@ static struct tevent_req *smbd_smb2_break_send(TALLOC_CTX *mem_ctx,
 	};
 
 	state->vector[1+SMBD_SMB2_BODY_IOV_OFS] = (struct iovec) {
-		.iov_base = discard_const_p(uint8_t, body),
+		.iov_base = state->body,
 		.iov_len  = body_len,
 	};
 
@@ -5360,10 +5416,8 @@ static NTSTATUS smbd_smb2_flush_with_ros(struct smbXsrv_connection *xconn)
 		}
 
 		if (lent) {
-			xconn->ack.unacked_bytes += n;
 			e->ros.lent = true;
 			e->ros.xconn = xconn;
-			e->ros.acked_bytes = xconn->ack.unacked_bytes;
 			continue;
 		}
 
