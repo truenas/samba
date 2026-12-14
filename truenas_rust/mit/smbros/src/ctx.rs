@@ -66,6 +66,9 @@ pub struct TnSmbrosEvent {
     pub flags: u32,
     pub status: u32,
     pub tag: u64,
+    /// In a SENT event, this is the offset in the byte stream after the last
+    /// byte of the PDU or 0 if the reactor did not start to send it.
+    pub sent_end: u64,
 }
 
 impl TnSmbrosEvent {
@@ -82,6 +85,7 @@ impl TnSmbrosEvent {
             flags: 0,
             status: 0,
             tag: 0,
+            sent_end: 0,
         }
     }
 }
@@ -343,7 +347,10 @@ pub unsafe extern "C" fn tn_smbros_next(
             EV_SENT => {
                 // SAFETY: as above.
                 let o = unsafe { Out::from_ev(n) };
-                *ev = TnSmbrosEvent::bare(o.cookie, TN_SMBROS_SENT);
+                *ev = TnSmbrosEvent {
+                    sent_end: o.end,
+                    ..TnSmbrosEvent::bare(o.cookie, TN_SMBROS_SENT)
+                };
                 return true;
             }
             _ => {

@@ -239,6 +239,9 @@ pub struct Reactor<S> {
     // Send
     pub(crate) sendq: BoxList<Out>,
     pub(crate) sending: bool,
+    /// This is the number of bytes of the connection that the kernel took
+    /// from the reactor.
+    pub(crate) sent: u64,
     pub(crate) gather: Gather,
     pub(crate) zc_on: bool,
     pub(crate) zc_pinned: usize,
@@ -286,6 +289,7 @@ impl<S> Reactor<S> {
             capped: false,
             sendq: BoxList::new(),
             sending: false,
+            sent: 0,
             gather: Gather::new(),
             zc_on: cfg.zc_min != usize::MAX,
             zc_pinned: 0,

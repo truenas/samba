@@ -33,7 +33,13 @@ pub struct Out {
     pub pooled: bool,
     /// True if the layer above finishes the PDU on the reactor first.
     pub finish: bool,
+    /// True if the send ends after this PDU and does not use zero-copy, so
+    /// that the SENT event comes as soon as the kernel has the PDU.
+    pub flush: bool,
     pub cookie: u64,
+    /// The reactor sets this to the offset in the byte stream after the last
+    /// byte of the PDU when it starts to send the PDU.
+    pub end: u64,
     /// Owned bytes in a block of the reactor's pool.
     pub block: Option<Block>,
     /// Owned bytes on the heap, used as spare capacity.
@@ -65,7 +71,9 @@ impl Out {
             lent: false,
             pooled: false,
             finish: false,
+            flush: false,
             cookie: 0,
+            end: 0,
             block: None,
             heap: None,
             plan: ptr::null_mut(),
@@ -82,7 +90,9 @@ impl Out {
         self.lent = false;
         self.pooled = false;
         self.finish = false;
+        self.flush = false;
         self.cookie = 0;
+        self.end = 0;
         self.plan = ptr::null_mut();
     }
 
