@@ -18,8 +18,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use truenas_smb_server::ffi::{
-    tn_smbsrv_attach, tn_smbsrv_delegate, tn_smbsrv_file_busy,
-    tn_smbsrv_file_close, tn_smbsrv_file_hold, tn_smbsrv_file_new,
+    tn_smbsrv_attach, tn_smbsrv_delegate, tn_smbsrv_file_close,
+    tn_smbsrv_file_hold, tn_smbsrv_file_jobs, tn_smbsrv_file_new,
     tn_smbsrv_keys_pin, tn_smbsrv_session_keys,
 };
 use truenas_smb_server::{
@@ -259,7 +259,29 @@ fn io(opcode: u16, who: u16, offset: u64, count: u32, data_ofs: usize) -> Io {
         data_ofs,
         pending_nonce_low: 0,
         pending_nonce_high: 0,
+        sync_tag: 0,
     }
+}
+
+/// A FLUSH reply head: the NBT header, the SMB2 header and 4 bytes of the
+/// body.
+fn flush_head() -> Vec<u8> {
+    let mut h = vec![0u8; 4 + 64 + 4];
+    h[3] = 64 + 4;
+    h[4..8].copy_from_slice(&SMB2_MAGIC);
+    h
+}
+
+/// Wait up to 5 seconds until `file` has no jobs. Returns its sync tag.
+fn jobs_end(file: *mut OpenFile) -> u64 {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut tag = 0u64;
+    // SAFETY: the caller keeps the file open.
+    while unsafe { tn_smbsrv_file_jobs(file, false, &raw mut tag) } {
+        assert!(Instant::now() < end, "the jobs did not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tag
 }
 
 fn temp_path(name: &str) -> std::path::PathBuf {
@@ -315,7 +337,7 @@ fn a_delegated_read_sends_the_data() {
     {
         let ev = rig.request(OP_READ, &[0u8; 49]);
         // SAFETY: the file is open.
-        assert!(!unsafe { tn_smbsrv_file_busy(file) });
+        assert!(!unsafe { tn_smbsrv_file_jobs(file, true, ptr::null_mut()) });
         rig.delegate(
             &ev,
             file,
@@ -396,7 +418,7 @@ fn a_slow_job_gets_an_interim_response() {
     let file = unsafe { tn_smbsrv_file_new(rig.ctx, fifo.as_raw_fd(), 9) };
     let ev = rig.request(OP_READ, &[0u8; 49]);
     // SAFETY: the file is open.
-    assert!(!unsafe { tn_smbsrv_file_busy(file) });
+    assert!(!unsafe { tn_smbsrv_file_jobs(file, true, ptr::null_mut()) });
     let mut h = head(100, true);
     h[4 + 14..4 + 16].copy_from_slice(&33u16.to_le_bytes());
     h[4 + 16..4 + 20].copy_from_slice(&0x09u32.to_le_bytes());
@@ -481,6 +503,48 @@ fn a_flush_reply_head_without_its_body_is_refused() {
     assert_eq!(rig.final_reply().len(), 64 + 4);
     // SAFETY: the file is open, and no job uses it now.
     unsafe { tn_smbsrv_file_close(file, ptr::null_mut()) };
+}
+
+/// After a FLUSH whose fsync succeeds, the reactor raises the sync tag of
+/// the file. A lower tag does not lower it. A failed fsync does not raise
+/// it: fsync(2) of a FIFO fails. `tn_smbsrv_file_jobs()` without
+/// `idle_event` does not ask for IDLE events.
+#[test]
+fn a_delegated_flush_raises_the_sync_tag() {
+    let f = test_file("synctag", 16);
+    let fifo = test_fifo("synctag-fifo");
+    let mut rig = Rig::new();
+    // SAFETY: the connection is live.
+    let who = unsafe { tn_smbros_conn_root(rig.conn) };
+    // SAFETY: the file and the FIFO stay open until the closes below.
+    let (file, bad) = unsafe {
+        (
+            tn_smbsrv_file_new(rig.ctx, f.as_raw_fd(), 14),
+            tn_smbsrv_file_new(rig.ctx, fifo.as_raw_fd(), 15),
+        )
+    };
+    assert_eq!(jobs_end(file), 0);
+    for (target, tag, ok, want) in [
+        (file, 5u64, true, 5u64),
+        (file, 3, true, 5),
+        (bad, 9, false, 0),
+    ] {
+        let ev = rig.request(OP_FLUSH, &[0u8; 20]);
+        let mut io = io(OP_FLUSH, who, 0, 0, 0);
+        io.sync_tag = tag;
+        rig.delegate(&ev, target, &io, &flush_head());
+        let msg = rig.final_reply();
+        assert_eq!(le32(&msg, 8) == 0, ok, "the status of tag {tag}");
+        assert_eq!(jobs_end(target), want, "the sync tag after tag {tag}");
+    }
+    let mut ev = TnSmbrosEvent::bare(0, 0);
+    // SAFETY: the context is live, and `ev` has room for an event.
+    assert!(!unsafe { tn_smbros_next(rig.ctx, &raw mut ev) });
+    // SAFETY: the files are open, and no job uses them now.
+    unsafe {
+        tn_smbsrv_file_close(file, ptr::null_mut());
+        tn_smbsrv_file_close(bad, ptr::null_mut());
+    }
 }
 
 /// The delegate refuses a vector with bytes at NULL, as the other calls

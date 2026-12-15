@@ -394,7 +394,7 @@ pub fn run(
                 Level::Warning,
                 "standby without a link: {e}"
             );
-            while !interrupt.wait(Duration::from_secs(3600)) {}
+            interrupt.park();
             return finish(standby);
         }
     };

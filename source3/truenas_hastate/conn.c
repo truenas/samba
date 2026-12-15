@@ -7,6 +7,8 @@
  */
 
 #include "includes.h"
+#include "smbd/smbd.h"
+#include "smbd/globals.h"
 #include "librpc/gen_ndr/ndr_smbXsrv.h"
 #include "lib/global_contexts.h"
 #include "messages.h"
@@ -33,16 +35,60 @@ void tn_this_process(void)
 	TALLOC_FREE(tn_c.epoch_file);
 	TALLOC_FREE(tn_c.tick_te);
 	TALLOC_FREE(tn_c.idle_te);
-	TALLOC_FREE(tn_c.fde);
+	TALLOC_FREE(tn_c.watch);
 	TALLOC_FREE(tn_c.reconnect_te);
 	TALLOC_FREE(tn_c.marker_te);
 	tn_c = (struct tn_client) { .pid = tevent_cached_getpid() };
 }
 
+/*
+ * The fd event of the connection, see tn_watch(). A reactor thread must not
+ * free an fd event, see smbd_smb2_ros_inline_trace_fd(). A call to the
+ * daemon can fail on a reactor thread. Then tn_disconnect() gives the watch
+ * and the socket to the main thread. The main thread frees the fd event,
+ * and then it closes the socket. Until then, a new connection cannot get
+ * the same fd.
+ */
+struct tn_conn_watch {
+	struct tevent_fd *fde;
+	struct tevent_immediate *im;
+	/* closed after the fd event is freed */
+	struct smbhad_conn *conn;
+};
+
+static int tn_conn_watch_destructor(struct tn_conn_watch *w)
+{
+	TALLOC_FREE(w->fde);
+	smbhad_conn_free(w->conn);
+	w->conn = NULL;
+	return 0;
+}
+
+static void tn_conn_watch_free_fn(struct tevent_context *ev,
+				  struct tevent_immediate *im,
+				  void *private_data)
+{
+	struct tn_conn_watch *w = talloc_get_type_abort(
+		private_data, struct tn_conn_watch);
+
+	TALLOC_FREE(w);
+}
+
 void tn_disconnect(void)
 {
-	TALLOC_FREE(tn_c.fde);
-	smbhad_conn_free(tn_c.conn);
+	struct tn_conn_watch *w = tn_c.watch;
+
+	tn_c.watch = NULL;
+	if ((w != NULL) && smbd_smb2_ros_inline_running()) {
+		w->conn = tn_c.conn;
+		tevent_schedule_immediate(w->im,
+					  global_event_context(),
+					  tn_conn_watch_free_fn,
+					  w);
+	} else {
+		TALLOC_FREE(w);
+		smbhad_conn_free(tn_c.conn);
+	}
 	tn_c.conn = NULL;
 	TALLOC_FREE(tn_c.idle_te);
 }
@@ -195,6 +241,14 @@ static void tn_closed_fn(struct tevent_context *ev,
 			 uint16_t flags,
 			 void *private_data)
 {
+	struct tn_conn_watch *w = talloc_get_type_abort(
+		private_data, struct tn_conn_watch);
+
+	if (w != tn_c.watch) {
+		/* A reactor disconnected. The immediate of w frees w next. */
+		tevent_fd_set_flags(fde, 0);
+		return;
+	}
 	DBG_NOTICE("truenas_smbhad closed the connection\n");
 	tn_disconnect();
 	tn_reconnect_later();
@@ -210,18 +264,39 @@ static void tn_closed_fn(struct tevent_context *ev,
  */
 void tn_watch(void)
 {
-	if ((tn_c.fde != NULL) || (tn_c.conn == NULL) ||
+	struct tn_conn_watch *w = NULL;
+
+	if ((tn_c.watch != NULL) || (tn_c.conn == NULL) ||
 	    (tn_c.role != TN_WORKER) ||
 	    ((tn_c.sconn == NULL) && (tn_c.client == NULL) &&
 	     !tn_c.scavenger)) {
 		return;
 	}
-	tn_c.fde = tevent_add_fd(global_event_context(),
-				 NULL,
-				 smbhad_conn_fd(tn_c.conn),
-				 TEVENT_FD_READ,
-				 tn_closed_fn,
-				 NULL);
+	w = talloc_zero(NULL, struct tn_conn_watch);
+	if (w == NULL) {
+		return;
+	}
+	talloc_set_destructor(w, tn_conn_watch_destructor);
+	/*
+	 * Make the immediate before the fd event. Then a failure on a reactor
+	 * thread does not free an fd event.
+	 */
+	w->im = tevent_create_immediate(w);
+	if (w->im == NULL) {
+		TALLOC_FREE(w);
+		return;
+	}
+	w->fde = tevent_add_fd(global_event_context(),
+			       w,
+			       smbhad_conn_fd(tn_c.conn),
+			       TEVENT_FD_READ,
+			       tn_closed_fn,
+			       w);
+	if (w->fde == NULL) {
+		TALLOC_FREE(w);
+		return;
+	}
+	tn_c.watch = w;
 }
 
 /* The epoch file that the daemon reported, or the configured one. */

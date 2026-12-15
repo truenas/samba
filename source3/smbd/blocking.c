@@ -25,6 +25,7 @@
 #include "lib/util/tevent_ntstatus.h"
 #include "lib/dbwrap/dbwrap_watch.h"
 #include "librpc/gen_ndr/ndr_open_files.h"
+#include "truenas_hastate/truenas_hastate.h"
 
 #undef DBGC_CLASS
 #define DBGC_CLASS DBGC_LOCKING
@@ -599,6 +600,8 @@ static void smbd_smb1_do_locks_try(struct tevent_req *req)
 	status = share_mode_do_locked_brl(state->fsp,
 					  smbd_smb1_do_locks_try_fn,
 					  req);
+	/* TrueNAS: a break of read caching waits after the lock */
+	truenas_hastate_settle();
 	if (!NT_STATUS_IS_OK(status)) {
 		smbd_smb1_brl_finish_by_req(req, status);
 		return;

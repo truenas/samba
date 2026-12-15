@@ -282,9 +282,10 @@ static NTSTATUS smbd_smb2_write_delegate(struct smbd_smb2_write_state *state,
 	 * The normal path refuses a write outside vfs_valid_pwrite_range()
 	 * with NT_STATUS_INVALID_PARAMETER.
 	 *
-	 * With HA state, smbd writes the file itself. smb2_write_complete()
-	 * marks the handles dirty again after the write. A flush during the
-	 * write can mark them clean.
+	 * With HA state, smbd marked the handles dirty before this. A write
+	 * of a reactor does not call smb2_write_complete(), which marks them
+	 * dirty again after a flush during the write. So smbd does not mark
+	 * the handles clean while a reactor has a job on the file.
 	 */
 	if (!smbd_smb2_ros_delegable(state->smb2req) ||
 	    in_data.length == 0 ||
@@ -294,8 +295,7 @@ static NTSTATUS smbd_smb2_write_delegate(struct smbd_smb2_write_state *state,
 	    fsp->op == NULL ||
 	    fsp->print_file != NULL ||
 	    fsp->fsp_flags.posix_append ||
-	    fsp->fsp_flags.write_time_forced ||
-	    truenas_hastate_enabled())
+	    fsp->fsp_flags.write_time_forced)
 	{
 		return NT_STATUS_RETRY;
 	}

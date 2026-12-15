@@ -40,6 +40,9 @@ pub struct Io {
     /// goes into the transform header as smbd puts its nonces there.
     pub pending_nonce_low: u64,
     pub pending_nonce_high: u64,
+    /// For a FLUSH: when the fsync succeeds, the reactor raises the sync tag
+    /// of the file to this value. See `tn_smbsrv_file_jobs()`.
+    pub sync_tag: u64,
 }
 
 fn check(
@@ -171,6 +174,7 @@ pub unsafe extern "C" fn tn_smbsrv_delegate(
     j.minimum = io.minimum;
     j.nonce[..8].copy_from_slice(&io.pending_nonce_low.to_le_bytes());
     j.nonce[8..].copy_from_slice(&io.pending_nonce_high.to_le_bytes());
+    j.sync_tag = io.sync_tag;
     if hold.start() {
         match io.opcode {
             SMB2_OP_READ => j.work = Work::Read,

@@ -56,16 +56,14 @@ pub struct Cookie<'a> {
     pub body: Body<'a>,
 }
 
-/// Encodes a version 1 cookie.
-///
-/// # Errors
-///
-/// A value has no XDR encoding.
-pub fn encode(c: &CookieV1<'_>) -> truenas_xdr::Result<Vec<u8>> {
-    truenas_xdr::to_bytes(&Cookie {
-        magic: MAGIC,
-        body: Body::V1(c.clone()),
-    })
+impl<'a> Cookie<'a> {
+    /// The version 1 cookie of `c`, to encode with `truenas_xdr`.
+    pub fn v1(c: CookieV1<'a>) -> Cookie<'a> {
+        Cookie {
+            magic: MAGIC,
+            body: Body::V1(c),
+        }
+    }
 }
 
 /// Decodes a cookie. `None` if `bytes` is not a cookie of `vfs_zfs_core` of
@@ -99,7 +97,10 @@ mod tests {
             "6B637A740000000100000003010203040506070800000005",
             "7368617265000000000000075646535F01020300",
         ));
-        assert_eq!(encode(&sample()).unwrap(), pinned);
+        assert_eq!(
+            truenas_xdr::to_bytes(&Cookie::v1(sample())).unwrap(),
+            pinned
+        );
         assert_eq!(decode(&pinned), Some(sample()));
         assert_eq!(decode(sample().inner.0), None, "a vfs_default cookie");
         let mut other = pinned.clone();

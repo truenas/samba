@@ -67,22 +67,19 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// Adds a put of `record`. Returns the encoded size of the operation.
-    pub fn put(&mut self, record: Record) -> usize {
-        self.push(Op::Put(record))
+    /// Adds a put of `record`.
+    pub fn put(&mut self, record: Record) {
+        self.push(Op::Put(record));
     }
 
-    /// Adds a delete of the record of `id`. Returns the encoded size of
-    /// the operation.
-    pub fn del(&mut self, id: u64) -> usize {
-        self.push(Op::Del(id))
+    /// Adds a delete of the record of `id`.
+    pub fn del(&mut self, id: u64) {
+        self.push(Op::Del(id));
     }
 
-    fn push(&mut self, op: Op) -> usize {
-        let n = truenas_xdr::serialized_size(&op).unwrap_or(0);
-        self.bytes += n;
+    fn push(&mut self, op: Op) {
+        self.bytes += truenas_xdr::serialized_size(&op).unwrap_or(0);
         self.ops.push(op);
-        n
     }
 
     /// The encoded size of the operations.
@@ -197,14 +194,14 @@ impl Connection {
         }
     }
 
-    /// Ends the rehydration. Returns the new generation.
+    /// Ends the rehydration.
     ///
     /// # Errors
     ///
     /// The request or the reply failed.
-    pub fn done(&mut self) -> Result<u64, Error> {
+    pub fn done(&mut self) -> Result<(), Error> {
         match call(&mut self.stream, &Request::Done)? {
-            Reply::DoneOk(generation) => Ok(generation),
+            Reply::DoneOk(_) => Ok(()),
             other => Err(unexpected("done", &other)),
         }
     }

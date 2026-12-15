@@ -61,6 +61,7 @@ enum tn_restore_result {
 	TN_DROP_CHANGED,
 	TN_DROP_FAILED,
 	TN_DROP_DELETE_PENDING,
+	TN_DROP_LEASE_BREAK,
 	TN_NUM_RESULTS
 };
 
@@ -74,7 +75,12 @@ static const char *tn_result_str[TN_NUM_RESULTS] = {
 	[TN_DROP_CHANGED] = "changed",
 	[TN_DROP_FAILED] = "failed",
 	[TN_DROP_DELETE_PENDING] = "delete on close",
+	[TN_DROP_LEASE_BREAK] = "lease break",
 };
+
+/* A record with one of these flags is a marker, not a handle. */
+#define TN_MARKER_FLAGS \
+	(TRUENAS_DURABLE_DELETE_PENDING | TRUENAS_DURABLE_LEASE_BREAK)
 
 struct tn_restore_ctx {
 	struct messaging_context *msg_ctx;
@@ -196,7 +202,10 @@ static enum tn_restore_result tn_restore_open(
 	lease_type = tn_lease_type(rec->op_type, rec->lease_state);
 
 	if (rec->flags & TRUENAS_DURABLE_LOCKS_UNSTABLE) {
-		/* Lock changes after this record can be lost. */
+		/*
+		 * An older smbd with "lock promises = first" wrote this
+		 * record. Lock changes after it can be lost.
+		 */
 		return TN_DROP_LOCKS;
 	}
 	if ((rec->num_locks != 0) &&
@@ -492,8 +501,7 @@ static void tn_entry_parse(TALLOC_CTX *mem_ctx, struct tn_entry *e)
 		return;
 	}
 	/* A marker has no handle, see tn_check_file(). */
-	if (!(r->flags & TRUENAS_DURABLE_DELETE_PENDING) &&
-	    !tn_record_valid(r)) {
+	if (!(r->flags & TN_MARKER_FLAGS) && !tn_record_valid(r)) {
 		DBG_WARNING("%s: the record has an unknown value\n",
 			    r->base_name);
 		smbhad_record_free(r);
@@ -559,6 +567,8 @@ static bool tn_same_lease(const struct tn_entry *a, const struct tn_entry *b)
  * than the records of other handles.
  * - A marker: the file has delete on close. Drop all records.
  * - A lease gets the states of its records with the highest epoch.
+ * - A break marker: a change broke the read caching of a lease. Drop the
+ *   records of the lease if this epoch is not later than the break.
  * - After a reboot or a failover, the file can lack a change that a client
  *   cached. Drop the records of the client of a dirty record, unless the
  *   writer synced its pools before a planned failover or the dataset of
@@ -611,6 +621,26 @@ static void tn_check_file(struct tn_restore_ctx *ctx,
 			if (tn_same_lease(&e[i], &e[j])) {
 				e[j].lease_epoch = epoch;
 				e[j].lease_state = state;
+			}
+		}
+	}
+
+	/* A break marker has no oplock type: tn_same_lease() is false. */
+	for (i = 0; i < n; i++) {
+		if (!(e[i].flags & TRUENAS_DURABLE_LEASE_BREAK)) {
+			continue;
+		}
+		e[i].result = TN_DROP_LEASE_BREAK;
+		for (j = 0; j < n; j++) {
+			if ((e[j].result == TN_RESTORED) &&
+			    (e[j].op_type == LEASE_OPLOCK) &&
+			    smb2_lease_equal(&e[i].client_guid,
+					     &e[i].lease_key,
+					     &e[j].client_guid,
+					     &e[j].lease_key) &&
+			    ((int16_t)(e[j].lease_epoch -
+				       e[i].lease_epoch) <= 0)) {
+				e[j].result = TN_DROP_LEASE_BREAK;
 			}
 		}
 	}
@@ -674,7 +704,7 @@ static void tn_restore_entry(struct tn_restore_ctx *ctx,
 	const char *share = e->share;
 	int snum = -1;
 
-	if (e->flags & TRUENAS_DURABLE_DELETE_PENDING) {
+	if (e->flags & TN_MARKER_FLAGS) {
 		/* a marker, not a handle */
 		TALLOC_FREE(frame);
 		return;
@@ -1031,8 +1061,8 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 		DBG_WARNING("durable handles after %s: restored %u "
 		    "(unflushed on sync=always %u), dropped %u "
 		    "(unflushed %u, locks %u, caching conflict %u, "
-		    "expired %u, changed %u, failed %u, delete on close %u) "
-		    "in %" PRIi64 " ms\n",
+		    "expired %u, changed %u, failed %u, delete on close %u, "
+		    "lease break %u) in %" PRIi64 " ms\n",
 		    tn_case_str(ctx.how),
 		    ctx.counts[TN_RESTORED],
 		    ctx.kept_sync_always,
@@ -1044,6 +1074,7 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 		    ctx.counts[TN_DROP_CHANGED],
 		    ctx.counts[TN_DROP_FAILED],
 		    ctx.counts[TN_DROP_DELETE_PENDING],
+		    ctx.counts[TN_DROP_LEASE_BREAK],
 		    nsec_time_diff(&t1, &t0) / 1000000);
 	}
 	/* Each child makes its own connection. */

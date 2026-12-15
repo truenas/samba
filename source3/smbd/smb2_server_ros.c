@@ -320,20 +320,28 @@ void smbd_smb2_ros_release(struct smbd_smb2_request *req)
 }
 
 /*
- * True if fsp has jobs whose file I/O did not end. A CLOSE then waits for
- * them with smbd_smb2_ros_file_block().
+ * True if fsp has jobs whose file I/O did not end. If idle_event is true,
+ * the reactor then sends TN_SMBSRV_IDLE after the last job. A CLOSE waits
+ * for it with smbd_smb2_ros_file_block(). *sync_tag gets the highest tag
+ * of a FLUSH of fsp whose fsync succeeded, see
+ * smbd_smb2_ros_job_sync_tag(), or 0. sync_tag can be NULL.
  */
-bool smbd_smb2_ros_file_busy(struct files_struct *fsp)
+bool smbd_smb2_ros_file_jobs(struct files_struct *fsp,
+			     bool idle_event,
+			     uint64_t *sync_tag)
 {
 	if (fsp->ros_file == NULL) {
+		if (sync_tag != NULL) {
+			*sync_tag = 0;
+		}
 		return false;
 	}
-	return tn_smbsrv_file_busy(fsp->ros_file->file);
+	return tn_smbsrv_file_jobs(fsp->ros_file->file, idle_event, sync_tag);
 }
 
 /*
  * Block queue until the file I/O of the reactors on fsp ends. Call this
- * after smbd_smb2_ros_file_busy() returned true.
+ * after smbd_smb2_ros_file_jobs() with idle_event returned true.
  */
 bool smbd_smb2_ros_file_block(struct files_struct *fsp,
 			      struct tevent_context *ev,
@@ -408,6 +416,19 @@ void smbd_smb2_ros_file_seq_bump(struct files_struct *fsp)
 {
 	if (fsp->ros_file != NULL) {
 		tn_smbsrv_file_seq_bump(fsp->ros_file->file);
+	}
+}
+
+/*
+ * When the fsync of the FLUSH job of req succeeds, the reactor raises the
+ * sync tag of the file to tag. See smbd_smb2_ros_file_jobs().
+ */
+void smbd_smb2_ros_job_sync_tag(struct smbd_smb2_request *req, uint64_t tag)
+{
+	struct smbd_smb2_ros_job *job = req->queue_entry.ros.job;
+
+	if (job != NULL) {
+		job->io.sync_tag = tag;
 	}
 }
 

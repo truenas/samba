@@ -54,6 +54,8 @@ pub(crate) struct Job {
     pub(crate) offset: u64,
     pub(crate) count: u32,
     pub(crate) minimum: u32,
+    /// See `Io::sync_tag`.
+    pub(crate) sync_tag: u64,
     /// The PDU of a WRITE and the offset of its data in the block.
     pub(crate) body: Option<Block>,
     pub(crate) data_at: usize,
@@ -89,6 +91,7 @@ impl Job {
             offset: 0,
             count: 0,
             minimum: 0,
+            sync_tag: 0,
             body: None,
             data_at: 0,
             reply: None,
@@ -425,6 +428,9 @@ pub(crate) fn on_done(
             // This matches smbd_smb2_flush_done().
             if res < 0 {
                 len = error_reply(j.head_buf(), hdr, status_of(l, -res));
+            } else if let Some(file) = j.hold.as_ref().and_then(|h| h.file()) {
+                // The hold ends after this. See tn_smbsrv_file_jobs().
+                file.raise_sync_tag(j.sync_tag);
             }
             finish(r, l, j, Reply::Head(len));
         }

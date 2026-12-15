@@ -866,6 +866,9 @@ static NTSTATUS close_normal_file(struct smb_request *req, files_struct *fsp,
 			NT_STATUS_RANGE_NOT_LOCKED);
 	}
 
+	/* TrueNAS: before smbd frees the file of the reactors */
+	truenas_hastate_closing(fsp);
+
 	if (fsp->op != NULL) {
 		is_durable = fsp->op->global->durable;
 	}

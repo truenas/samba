@@ -535,7 +535,6 @@ typedef struct files_struct {
 	uint64_t hastate_fsid;
 	/* TrueNAS: truenas_smbhad state, see truenas_hastate/send.c */
 	struct tn_pending *hastate_pending;
-	uint64_t hastate_lock_tick;
 
 	/*
 	 * Cache of share_mode_data->flags
@@ -588,8 +587,6 @@ typedef struct files_struct {
 #define TRUENAS_FSP_HA_DIRTY		0x0002
 /* smbd sent the record to truenas_smbhad */
 #define TRUENAS_FSP_HA_SENT		0x0004
-/* the record on the standby can lack the last lock changes */
-#define TRUENAS_FSP_HA_LOCKS_UNSTABLE	0x0008
 /* the recorded handles of the file are dirty */
 #define TRUENAS_FSP_HA_FILE_DIRTY	0x0010
 /* the dataset of the file has sync=disabled */
@@ -598,6 +595,13 @@ typedef struct files_struct {
 #define TRUENAS_FSP_HA_DELETE_PENDING	0x0040
 /* the dataset of the file has sync=always */
 #define TRUENAS_FSP_HA_SYNC_ALWAYS	0x0080
+/*
+ * a wait for the standby ended after a dirty record of the handle, and smbd
+ * sent no clean record of the handle after it
+ */
+#define TRUENAS_FSP_HA_STANDBY_DIRTY	0x0100
+/* the last record of the handle that smbd put in a batch is dirty */
+#define TRUENAS_FSP_HA_PUT_DIRTY	0x0200
 
 /*
  * The fsp flags "is_pathref" and "is_fsa"

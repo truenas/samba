@@ -137,6 +137,15 @@
 #define TRUENAS_DURABLE_DELETE_PENDING 16
 
 /**
+ * Not a handle: a marker. A change of the file broke the read caching of
+ * the lease of `client_guid` and `lease_key` to none. The break gives the
+ * lease the epoch `lease_epoch`. The restore drops the records of the
+ * lease on the file whose lease epoch is not later. A reader that does not
+ * know the flag restores no handles.
+ */
+#define TRUENAS_DURABLE_LEASE_BREAK 32
+
+/**
  * The dataset of the file has sync=always, where each change that the
  * client saw succeed is on disk. The restore keeps the record without a
  * synced mark even if it is dirty. A reader that does not know the flag

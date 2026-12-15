@@ -62,6 +62,8 @@ pub struct OpenFile {
     seq: AtomicU64,
     /// The end of the last read that returned data, or `NO_POS`.
     pos: AtomicU64,
+    /// The highest `Io::sync_tag` of a FLUSH whose fsync succeeded.
+    sync_tag: AtomicU64,
     /// True if smbd closed the file.
     closed: AtomicBool,
     cookie: u64,
@@ -78,6 +80,11 @@ impl OpenFile {
 
     pub(crate) fn set_pos(&self, pos: u64) {
         self.pos.store(pos, Ordering::Release);
+    }
+
+    /// A FLUSH job calls this before its hold ends.
+    pub(crate) fn raise_sync_tag(&self, tag: u64) {
+        self.sync_tag.fetch_max(tag, Ordering::Release);
     }
 
     fn take_pos(&self) -> Option<u64> {
@@ -264,6 +271,7 @@ pub unsafe extern "C" fn tn_smbsrv_file_new(
         state: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         pos: AtomicU64::new(NO_POS),
+        sync_tag: AtomicU64::new(0),
         closed: AtomicBool::new(false),
         cookie,
         hub,
@@ -391,21 +399,39 @@ pub unsafe extern "C" fn tn_smbsrv_file_take_pos(
     true
 }
 
-/// True if `file` has pending or running jobs. After this call,
-/// `tn_smbros_next()` returns `TN_SMBSRV_IDLE` with the cookie of `file`
-/// each time the last job of `file` ends. The reactor queues the reply of
-/// each job before that event. `tn_smbros_next()` drops the IDLE events of
-/// a closed file.
+/// True if `file` has pending or running jobs. If `idle_event` is true,
+/// `tn_smbros_next()` then returns `TN_SMBSRV_IDLE` with the cookie of
+/// `file` each time the last job of `file` ends. The reactor queues the
+/// reply of each job before that event. `tn_smbros_next()` drops the IDLE
+/// events of a closed file. If `sync_tag` is not NULL, `*sync_tag` gets the
+/// highest `sync_tag` of a FLUSH job of `file` whose fsync succeeded, or 0.
+/// A job raises it before the job ends. So after a false return,
+/// `*sync_tag` includes each job that ended.
 ///
 /// # Safety
 ///
 /// `file` is from `tn_smbsrv_file_new()`. The caller did not call
-/// `tn_smbsrv_file_close()` on it.
+/// `tn_smbsrv_file_close()` on it. `sync_tag` is NULL or writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tn_smbsrv_file_busy(file: *const OpenFile) -> bool {
+pub unsafe extern "C" fn tn_smbsrv_file_jobs(
+    file: *const OpenFile,
+    idle_event: bool,
+    sync_tag: *mut u64,
+) -> bool {
     // SAFETY: the caller passes a live file.
     let file = unsafe { &*file };
-    file.state.fetch_or(WAIT_EVENT, Ordering::AcqRel) & JOBS != 0
+    // The acquire pairs with the release of the hold, see hold_free().
+    let state = if idle_event {
+        file.state.fetch_or(WAIT_EVENT, Ordering::AcqRel)
+    } else {
+        file.state.load(Ordering::Acquire)
+    };
+    if !sync_tag.is_null() {
+        let tag = file.sync_tag.load(Ordering::Acquire);
+        // SAFETY: the caller passes room for the tag.
+        unsafe { sync_tag.write(tag) };
+    }
+    state & JOBS != 0
 }
 
 /// Close `file`. This call blocks until the running jobs of `file` end.

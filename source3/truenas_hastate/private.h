@@ -22,6 +22,12 @@
 #define TN_MARKER_ID (UINT64_C(1) << 63)
 
 /*
+ * The id of a break marker: bits 63 and 62, the pid at bit 32 and a count
+ * of the process. A persistent id has 32 bits.
+ */
+#define TN_BREAK_MARKER_ID (TN_MARKER_ID | (UINT64_C(1) << 62))
+
+/*
  * The connection to the local truenas_smbhad
  */
 
@@ -33,21 +39,35 @@ struct tn_pending {
 	struct tn_marker *marker;
 	/* set by tn_submit(): the record was too large, smbd sent a delete */
 	bool deleted;
+	/* not 0: the tick waits for a flush, see tn_clean_synced() */
+	uint64_t sync_tag;
 };
 
 /*
- * A marker: a record of a file with delete on close, not of a handle. The
- * restore drops all records of the file, see tn_delete_pending().
+ * A marker: a record of a file, not of a handle. flags is
+ * TRUENAS_DURABLE_DELETE_PENDING: the file has delete on close. The
+ * restore drops all records of the file, see tn_delete_pending(). Or
+ * TRUENAS_DURABLE_LEASE_BREAK: a change broke the lease of client_guid and
+ * lease_key, see truenas_hastate_read_break().
  */
 struct tn_marker {
 	struct tn_marker *prev, *next;
 	uint64_t id;
+	uint32_t flags;
 	struct file_id file_id;
 	uint32_t name_hash;
 	uint64_t fsid;
 	char *share;
 	char *servicepath;
 	char *base_name;
+	struct GUID client_guid;
+	struct smb2_lease_key lease_key;
+	/* the epoch of the lease after the break */
+	uint16_t lease_epoch;
+	/* the lease no longer needed the marker at the last check */
+	bool unneeded;
+	/* the entry that sends the marker at the next tick, or NULL */
+	struct tn_pending *pending;
 };
 
 struct tn_client {
@@ -69,13 +89,15 @@ struct tn_client {
 	/* tn_check_deletes() drops at this count. 0: TN_MAX_DELETES */
 	size_t drop_at;
 	struct tn_marker *markers;
+	/* the count in the id of the last break marker */
+	uint32_t break_markers;
 	struct tevent_timer *marker_te;
 	struct tevent_timer *tick_te;
 	struct tevent_timer *idle_te;
-	struct tevent_fd *fde;
+	/* the fd event of conn, see tn_watch() */
+	struct tn_conn_watch *watch;
 	struct tevent_timer *reconnect_te;
 	unsigned int reconnect_secs;
-	uint64_t tick;
 	time_t last_used;
 	/* the scavenger, see truenas_hastate_scavenger_start() */
 	bool scavenger;
@@ -83,6 +105,10 @@ struct tn_client {
 	/* the client whose connections the daemon gets, see tn_send_conns() */
 	struct smbXsrv_client *client;
 	uint64_t conns_instance;	/* 0: the daemon lacks them */
+	/* true during a wait for the standby, see tn_put_dirty() */
+	bool keep_dirty;
+	/* the last sync tag, see truenas_hastate_flush_delegated() */
+	uint64_t sync_tag;
 };
 
 _PRIVATE_ extern struct tn_client tn_c;
@@ -124,6 +150,7 @@ _PRIVATE_ int tn_put_marker(struct smbhad_batch *b,
 
 /* hooks.c */
 _PRIVATE_ bool tn_durable_enabled(void);
+_PRIVATE_ void tn_clean_synced(struct files_struct *fsp);
 
 /* send.c */
 _PRIVATE_ void tn_unlink_pending(struct tn_pending *p);

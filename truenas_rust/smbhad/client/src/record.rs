@@ -35,6 +35,12 @@ pub const TRUENAS_DURABLE_LOCKS_UNSTABLE: u32 = 0x4;
 /// Not a handle: a marker. The file has delete on close. The restore drops
 /// all records of the file.
 pub const TRUENAS_DURABLE_DELETE_PENDING: u32 = 0x10;
+/// Not a handle: a marker. A change of the file broke the read caching of
+/// the lease of `client_guid` and `lease_key` to none. The break gives the
+/// lease the epoch `lease_epoch`. The restore drops the records of the
+/// lease on the file whose lease epoch is not later. A reader that does not
+/// know the flag restores no handles.
+pub const TRUENAS_DURABLE_LEASE_BREAK: u32 = 0x20;
 /// The dataset of the file has sync=always, where each change that the
 /// client saw succeed is on disk. The restore keeps the record without a
 /// synced mark even if it is dirty. A reader that does not know the flag
@@ -50,7 +56,8 @@ pub(crate) const CRITICAL_FLAGS: u32 = 0x0000_ffff;
 pub(crate) const KNOWN_FLAGS: u32 = TRUENAS_DURABLE_DISCONNECTED
     | TRUENAS_DURABLE_DIRTY
     | TRUENAS_DURABLE_LOCKS_UNSTABLE
-    | TRUENAS_DURABLE_DELETE_PENDING;
+    | TRUENAS_DURABLE_DELETE_PENDING
+    | TRUENAS_DURABLE_LEASE_BREAK;
 /// An unknown extension with this bit makes a reader drop the record.
 pub(crate) const EXT_CRITICAL: u32 = 0x8000_0000;
 
@@ -157,8 +164,8 @@ pub enum Record {
 /// # Errors
 ///
 /// A value has no XDR encoding, for example more than 15 sub authorities.
-pub fn encode(r: &RecordV1) -> truenas_xdr::Result<Vec<u8>> {
-    truenas_xdr::to_bytes(&Record::V1(r.clone()))
+pub fn encode(r: RecordV1) -> truenas_xdr::Result<Vec<u8>> {
+    truenas_xdr::to_bytes(&Record::V1(r))
 }
 
 /// Decodes a record. `None` if `bytes` is not a record that this version
@@ -287,7 +294,7 @@ pub(crate) mod tests {
     #[test]
     fn a_record_has_the_pinned_bytes() {
         let pinned = unhex(PINNED);
-        assert_eq!(encode(&sample()).unwrap(), pinned);
+        assert_eq!(encode(sample()).unwrap(), pinned);
         assert_eq!(decode(&pinned), Some(sample()));
     }
 
@@ -316,10 +323,14 @@ pub(crate) mod tests {
         let mut bad = pinned.clone();
         set_u32(&mut bad, 4, TRUENAS_DURABLE_DISCONNECTED | PERSISTENT);
         assert_eq!(decode(&bad), None, "a persistent handle");
-        set_u32(&mut bad, 4, 0x20);
+        set_u32(&mut bad, 4, 0x40);
         assert_eq!(decode(&bad), None, "an unknown critical flag");
         set_u32(&mut bad, 4, TRUENAS_DURABLE_DELETE_PENDING);
         assert_eq!(decode(&bad).unwrap().flags, TRUENAS_DURABLE_DELETE_PENDING);
+        // A reader without the flag must drop the marker, not restore it.
+        assert_ne!(TRUENAS_DURABLE_LEASE_BREAK & CRITICAL_FLAGS, 0);
+        set_u32(&mut bad, 4, TRUENAS_DURABLE_LEASE_BREAK);
+        assert_eq!(decode(&bad).unwrap().flags, TRUENAS_DURABLE_LEASE_BREAK);
         set_u32(&mut bad, 4, TRUENAS_DURABLE_DISCONNECTED | 0x0002_0000);
         assert_eq!(
             decode(&bad).unwrap().flags,
@@ -344,8 +355,8 @@ pub(crate) mod tests {
     fn an_authority_of_48_bits_or_more_is_out_of_range() {
         let mut r = sample();
         r.owner.authority = 1 << 48;
-        assert_eq!(decode(&encode(&r).unwrap()), None);
+        assert_eq!(decode(&encode(r.clone()).unwrap()), None);
         r.owner.sub_auths = Bounded(vec![0; 16]);
-        assert!(encode(&r).is_err(), "16 sub authorities");
+        assert!(encode(r).is_err(), "16 sub authorities");
     }
 }

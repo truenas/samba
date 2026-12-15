@@ -424,10 +424,10 @@ struct OwnedRecord {
     locks: Vec<record::Lock>,
 }
 
-fn owned_record(r: &record::RecordV1) -> Option<Box<OwnedRecord>> {
-    let servicepath = CString::new(r.servicepath.0.clone()).ok()?;
-    let base_name = CString::new(r.base_name.0.clone()).ok()?;
-    let locks = r.locks.clone();
+fn owned_record(r: record::RecordV1) -> Option<Box<OwnedRecord>> {
+    let servicepath = CString::new(r.servicepath.0).ok()?;
+    let base_name = CString::new(r.base_name.0).ok()?;
+    let locks = r.locks;
     let c = DurableRecord {
         flags: r.flags,
         updated: r.updated,
@@ -621,7 +621,7 @@ pub unsafe extern "C" fn smbhad_batch_put(
             return TN_PUT_FAILED;
         };
         let (Ok(body), Some(Ok(share))) =
-            (record::encode(&rec), share.map(std::str::from_utf8))
+            (record::encode(rec), share.map(std::str::from_utf8))
         else {
             set_error("the record has no encoding");
             return TN_PUT_FAILED;
@@ -746,14 +746,15 @@ pub unsafe extern "C" fn smbhad_rehydrate(
     guard(libc::EIO, || {
         // SAFETY: the caller guarantees a valid connection.
         let c = unsafe { &mut *c };
-        let page = match c.link.rehydrate(cursor, max_bytes) {
+        let mut page = match c.link.rehydrate(cursor, max_bytes) {
             Ok(p) => p,
             Err(e) => return errno(&e),
         };
+        // The C page reads the shares from `shares`, not from `page`.
         let Ok(shares) = page
             .records
-            .iter()
-            .map(|r| CString::new(r.share.clone()))
+            .iter_mut()
+            .map(|r| CString::new(std::mem::take(&mut r.share)))
             .collect::<Result<Vec<CString>, _>>()
         else {
             set_error("a share name with a NUL byte");
@@ -818,7 +819,7 @@ pub unsafe extern "C" fn smbhad_done(c: *mut Conn) -> c_int {
         // SAFETY: the caller guarantees a valid connection.
         let c = unsafe { &mut *c };
         match c.link.done() {
-            Ok(_) => 0,
+            Ok(()) => 0,
             Err(e) => errno(&e),
         }
     })
@@ -970,8 +971,7 @@ pub unsafe extern "C" fn smbhad_record_decode(
         }
         // SAFETY: the caller guarantees `len` bytes at `buf`.
         let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-        let Some(r) = record::decode(bytes).as_ref().and_then(owned_record)
-        else {
+        let Some(r) = record::decode(bytes).and_then(owned_record) else {
             set_error("not a record that this version can restore");
             return std::ptr::null_mut();
         };
@@ -1018,21 +1018,23 @@ pub unsafe extern "C" fn smbhad_cookie_encode(
         ) else {
             return 0;
         };
-        let Ok(bytes) = cookie::encode(&cookie::CookieV1 {
+        let cookie = cookie::Cookie::v1(cookie::CookieV1 {
             flags: c.flags,
             change_cookie: c.change_cookie,
             share: VarOpaqueRef(share),
             inner: VarOpaqueRef(inner),
-        }) else {
+        });
+        let Ok(n) = truenas_xdr::serialized_size(&cookie) else {
             return 0;
         };
-        if !buf.is_null() && len >= bytes.len() {
+        if !buf.is_null() && len >= n {
             // SAFETY: the caller guarantees `len` bytes at `buf`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+            let out = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+            if truenas_xdr::to_writer(out, &cookie).is_err() {
+                return 0;
             }
         }
-        bytes.len()
+        n
     })
 }
 
@@ -1129,7 +1131,7 @@ mod tests {
         base_name: &CStr,
         locks: &[record::Lock],
     ) -> DurableRecord {
-        let r = owned_record(&sample()).unwrap();
+        let r = owned_record(sample()).unwrap();
         DurableRecord {
             servicepath: servicepath.as_ptr(),
             base_name: base_name.as_ptr(),
@@ -1169,7 +1171,7 @@ mod tests {
             app_instance_vlow: 0,
             ..sample()
         };
-        assert_eq!(rec.body.0, record::encode(&want).unwrap());
+        assert_eq!(rec.body.0, record::encode(want).unwrap());
     }
 
     #[test]
@@ -1276,6 +1278,14 @@ mod tests {
             smbhad_cookie_encode(&raw const c, std::ptr::null_mut(), 0)
         };
         let mut buf = vec![0u8; n];
+        // SAFETY: `buf` has `n` bytes.
+        assert_eq!(
+            unsafe {
+                smbhad_cookie_encode(&raw const c, buf.as_mut_ptr(), n - 1)
+            },
+            n
+        );
+        assert!(buf.iter().all(|&b| b == 0), "a short buffer gets no bytes");
         // SAFETY: `buf` has `n` bytes.
         assert_eq!(
             unsafe { smbhad_cookie_encode(&raw const c, buf.as_mut_ptr(), n) },

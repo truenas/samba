@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::daemon::{Copy, Interrupt, Reason, THREAD_STACK};
 use crate::epoch::{Bumped, EpochError, EpochFile};
 use crate::ids;
-use crate::primary::{AdvanceError, Effect, Primary, Settings, Waiter};
+use crate::primary::{Effect, Primary, Settings, Waiter};
 use crate::proto::local::{Client, Failure, Hello, Origin, Reply, Request};
 use crate::proto::repl::ReplRequest;
 use crate::proto::{
@@ -66,15 +66,8 @@ enum Conn {
 enum Msg {
     Tick,
     Bumped(Result<Bumped, String>),
-    Advanced(u64, Result<(), AdvanceError>),
+    Advanced(u64, Result<(), EpochError>),
     Read(u64, Result<u64, String>),
-}
-
-/// Epoch file writes for the worker thread.
-enum Job {
-    Bump(u64),
-    Advance(u64, u64),
-    Read(u64),
 }
 
 type Core = Rc<RefCell<Primary<Deferred>>>;
@@ -140,20 +133,17 @@ type LocalsRc = Rc<RefCell<Locals>>;
 fn dispatch(
     core: &mut Primary<Deferred>,
     pushes: &Pushes,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Effect>,
     interrupt: &Interrupt,
 ) {
     for effect in core.take_effects() {
         match effect {
             Effect::Restart => interrupt.raise(Reason::Restart),
-            Effect::Read { writes } => {
-                let _ = jobs.send(Job::Read(writes));
-            }
-            Effect::Bump { floor } => {
-                let _ = jobs.send(Job::Bump(floor));
-            }
-            Effect::Advance { tag, from } => {
-                let _ = jobs.send(Job::Advance(tag, from));
+            // The epoch worker writes and reads the epoch file.
+            job @ (Effect::Read { .. }
+            | Effect::Bump { .. }
+            | Effect::Advance { .. }) => {
+                let _ = jobs.send(job);
             }
             Effect::Close { conn } => {
                 if let Some(p) = pushes.borrow_mut().remove(&conn) {
@@ -274,6 +264,40 @@ pub struct Identity {
     pub boot: BootId,
 }
 
+/// Calls `f` once a second until it succeeds. Logs the first error with
+/// `first`, and the error after 10 s and then once a minute with `lasting`.
+/// `None` if `interrupt` is raised first.
+fn retry<T, E: std::fmt::Display>(
+    interrupt: &Interrupt,
+    log: &Logger,
+    first: &str,
+    lasting: &str,
+    mut f: impl FnMut() -> Result<T, E>,
+) -> Option<T> {
+    let mut failures = 0u32;
+    loop {
+        match f() {
+            Ok(v) => return Some(v),
+            Err(e) => {
+                failures += 1;
+                if failures == 1 {
+                    truenas_ros::log!(log, Level::Warning, "{first}: {e}");
+                } else if failures == 10 || failures.is_multiple_of(60) {
+                    truenas_ros::log!(
+                        log,
+                        Level::Error,
+                        "{lasting} for {failures} s, so there is no primary: \
+                         {e}"
+                    );
+                }
+                if interrupt.wait(Duration::from_secs(1)) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Runs the primary role until `interrupt` is raised. Returns the copy.
 #[allow(clippy::too_many_lines)]
 pub fn run(
@@ -285,44 +309,24 @@ pub fn run(
     log: &Logger,
 ) -> Copy {
     let ef = EpochFile::new(&cfg.epoch_file);
-    let mut failures = 0u32;
-    let file_epoch = loop {
-        match ef.read_foreign() {
-            Ok((e, foreign)) => {
-                if foreign {
-                    truenas_ros::log!(
-                        log,
-                        Level::Warning,
-                        "the epoch file is of another file system: no copy \
-                         is restorable with it"
-                    );
-                }
-                break e;
-            }
-            Err(e) => {
-                // A damaged file holds the primary, and smbd waits for it at
-                // each start: an error after 10 s, then once a minute.
-                failures += 1;
-                if failures == 1 {
-                    truenas_ros::log!(
-                        log,
-                        Level::Warning,
-                        "reading the epoch file: {e}"
-                    );
-                } else if failures == 10 || failures.is_multiple_of(60) {
-                    truenas_ros::log!(
-                        log,
-                        Level::Error,
-                        "the epoch file is not readable for {failures} s, \
-                         so there is no primary: {e}"
-                    );
-                }
-                if interrupt.wait(Duration::from_secs(1)) {
-                    return copy;
-                }
-            }
-        }
+    // A damaged file holds the primary, and smbd waits for it at each start.
+    let Some((file_epoch, foreign)) = retry(
+        interrupt,
+        log,
+        "reading the epoch file",
+        "the epoch file is not readable",
+        || ef.read_foreign(),
+    ) else {
+        return copy;
     };
+    if foreign {
+        truenas_ros::log!(
+            log,
+            Level::Warning,
+            "the epoch file is of another file system: no copy is \
+             restorable with it"
+        );
+    }
     // smbd resets the other controller's connections even if the replica is
     // not restorable, because its clients reconnect faster.
     let peer_conns = match &copy {
@@ -331,38 +335,20 @@ pub fn run(
     };
     let (store, header, origin) =
         classify(copy, file_epoch, me.node, me.boot, log);
-    let mut failures = 0u32;
-    let (epoch, previous) = loop {
-        match ef.bump(file_epoch.max(header.tag)) {
-            Ok(b) => break (b.epoch, b.previous),
-            Err(e) => {
-                // As the read above: an error after 10 s, then once a
-                // minute.
-                failures += 1;
-                if failures == 1 {
-                    truenas_ros::log!(
-                        log,
-                        Level::Warning,
-                        "fencing at start: {e}"
-                    );
-                } else if failures == 10 || failures.is_multiple_of(60) {
-                    truenas_ros::log!(
-                        log,
-                        Level::Error,
-                        "fencing at start fails for {failures} s, so there \
-                         is no primary: {e}"
-                    );
-                }
-                if interrupt.wait(Duration::from_secs(1)) {
-                    return Copy::Own {
-                        store,
-                        header,
-                        origin,
-                        epoch: file_epoch,
-                    };
-                }
-            }
-        }
+    let floor = file_epoch.max(header.tag);
+    let Some(Bumped { epoch, previous }) = retry(
+        interrupt,
+        log,
+        "fencing at start",
+        "fencing at start fails",
+        || ef.bump(floor),
+    ) else {
+        return Copy::Own {
+            store,
+            header,
+            origin,
+            epoch: file_epoch,
+        };
     };
     let (store, header, origin) = after_start_fence(
         (store, header, origin),
@@ -493,7 +479,7 @@ fn serve(
     let peer = link.map(|(_, p)| p);
     let pushes: Pushes = Rc::new(RefCell::new(HashMap::new()));
     let locals: LocalsRc = Rc::new(RefCell::new(Locals::default()));
-    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+    let (jobs_tx, jobs_rx) = mpsc::channel::<Effect>();
     let next_id = Rc::new(Cell::new(0u64));
     let allowed_uid = cfg.allowed_uid;
 
@@ -738,7 +724,7 @@ fn link_probe(
                 Level::Notice,
                 "link port {addr} is free: starting again with the link"
             );
-            interrupt.raise(Reason::Link);
+            interrupt.raise(Reason::Restart);
             return;
         }
     }
@@ -755,26 +741,22 @@ fn start_time(pid: u32) -> Option<u64> {
 
 fn epoch_worker(
     ef: &EpochFile,
-    jobs: &mpsc::Receiver<Job>,
+    jobs: &mpsc::Receiver<Effect>,
     control: &ControlHandle,
 ) {
     while let Ok(job) = jobs.recv() {
         let msg = match job {
-            Job::Bump(floor) => {
+            Effect::Bump { floor } => {
                 Msg::Bumped(ef.bump(floor).map_err(|e| e.to_string()))
             }
-            Job::Read(writes) => {
+            Effect::Read { writes } => {
                 Msg::Read(writes, ef.read().map_err(|e| e.to_string()))
             }
-            Job::Advance(tag, from) => Msg::Advanced(
-                tag,
-                ef.advance_to(tag, from).map_err(|e| match e {
-                    EpochError::Stale { current } => {
-                        AdvanceError::Stale { current }
-                    }
-                    other => AdvanceError::Failed(other.to_string()),
-                }),
-            ),
+            Effect::Advance { tag, from } => {
+                Msg::Advanced(tag, ef.advance_to(tag, from))
+            }
+            // dispatch() runs these itself.
+            Effect::Close { .. } | Effect::Restart => continue,
         };
         control.send(Box::new(msg));
     }
@@ -784,7 +766,7 @@ fn epoch_worker(
 fn local(
     core: &Core,
     pushes: &Pushes,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Effect>,
     interrupt: &Interrupt,
     locals: &LocalsRc,
     id: u64,

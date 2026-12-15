@@ -177,19 +177,15 @@ pub const MAX_RECORD_BYTES: usize = 64 << 10;
 /// Encodes `v` as one framed XDR message. `None` if `v` has no encoding or
 /// is larger than `MAX_FRAME`.
 pub fn encode<T: Serialize>(v: &T) -> Option<Vec<u8>> {
-    frame(&truenas_xdr::to_bytes(v).ok()?)
-}
-
-/// Adds the length prefix to an encoded body. Returns `None` if `body` is
-/// larger than `MAX_FRAME`.
-pub fn frame(body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() > MAX_FRAME {
+    // The length goes in front of the body after the encode.
+    let mut out = vec![0; 4];
+    truenas_xdr::to_writer(&mut out, v).ok()?;
+    let body = out.len() - 4;
+    if body > MAX_FRAME {
         return None;
     }
-    let len = u32::try_from(body.len()).ok()?;
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(body);
+    let len = u32::try_from(body).ok()?;
+    out[..4].copy_from_slice(&len.to_be_bytes());
     Some(out)
 }
 
@@ -275,7 +271,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_frame_is_a_big_endian_length_then_the_body() {
-        assert_eq!(frame(b"xy").unwrap(), [0, 0, 0, 2, b'x', b'y']);
-        assert!(frame(&vec![0; MAX_FRAME + 1]).is_none());
+        assert_eq!(
+            encode(&Op::Del(5)).unwrap(),
+            [0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 5]
+        );
+        // An opaque body is its length and its bytes.
+        let fits = encode(&VarOpaque(vec![0; MAX_FRAME - 4])).unwrap();
+        assert_eq!(fits.len(), 4 + MAX_FRAME);
+        assert_eq!(fits[..4], (MAX_FRAME as u32).to_be_bytes());
+        assert!(encode(&VarOpaque(vec![0; MAX_FRAME - 3])).is_none());
     }
 }

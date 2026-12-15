@@ -59,6 +59,7 @@ bool set_share_mode(
 	uint32_t share_access,
 	uint32_t access_mask);
 void share_mode_set_purged_fn(void (*fn)(uint64_t share_file_id));
+bool share_mode_lock_held(void);
 bool share_mode_entry_lookup(struct file_id id,
 			     struct server_id pid,
 			     uint64_t share_file_id,

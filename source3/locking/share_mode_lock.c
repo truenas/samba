@@ -763,6 +763,12 @@ static TDB_DATA share_mode_lock_key = {
 };
 static size_t share_mode_lock_key_refcount = 0;
 
+/* TrueNAS: true while this process holds a share mode lock */
+bool share_mode_lock_held(void)
+{
+	return share_mode_lock_key_refcount > 0;
+}
+
 static bool share_mode_g_lock_within_cb(TDB_DATA key)
 {
 	int cmp;

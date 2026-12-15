@@ -781,6 +781,8 @@ static void smbd_smb2_lock_try(struct tevent_req *req)
 	status = share_mode_do_locked_brl(state->fsp,
 					  smbd_do_locks_try_fn,
 					  req);
+	/* TrueNAS: a break of read caching waits after the lock */
+	truenas_hastate_settle();
 	if (!NT_STATUS_IS_OK(status)) {
 		tevent_req_nterror(req, status);
 		return;

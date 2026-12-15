@@ -60,14 +60,11 @@ pub enum Reason {
     Stop,
     /// SIGHUP. The daemon reads the configuration again. The role can change.
     Reload,
-    /// With `auto`, the detected role is not the current role.
-    Role,
-    /// The primary dropped its copy. The role starts again.
+    /// The role starts again. With `auto`, the detected role is not the
+    /// current role. Or the primary dropped its copy. Or the primary served
+    /// smbd without the link because the link port was not free, and the
+    /// port is free now. Then the role keeps the copy.
     Restart,
-    /// The primary served smbd without the link because the link port was
-    /// not free. The port is free now. The role starts again with the link
-    /// and keeps the copy.
-    Link,
 }
 
 #[derive(Debug, Default)]
@@ -97,11 +94,7 @@ impl Interrupt {
         g.reason = Some(match (g.reason, reason) {
             (Some(Reason::Stop), _) | (_, Reason::Stop) => Reason::Stop,
             (Some(Reason::Reload), _) | (_, Reason::Reload) => Reason::Reload,
-            (Some(Reason::Role), _) | (_, Reason::Role) => Reason::Role,
-            (Some(Reason::Restart), _) | (_, Reason::Restart) => {
-                Reason::Restart
-            }
-            _ => Reason::Link,
+            _ => Reason::Restart,
         });
         if let Some(h) = &g.shutdown {
             h.shutdown();
@@ -117,6 +110,11 @@ impl Interrupt {
     /// Returns the reason to stop and clears it.
     pub fn take(&self) -> Option<Reason> {
         self.lock().reason.take()
+    }
+
+    /// Waits until a reason to stop is set.
+    pub fn park(&self) {
+        while !self.wait(Duration::from_secs(3600)) {}
     }
 
     /// Waits up to `d` for a reason to stop. Returns true if a reason is set.
@@ -306,8 +304,8 @@ pub fn run(config_path: &Path, log: &Logger) -> Result<(), String> {
         let role = if node.is_some() { role } else { Role::Idle };
         truenas_ros::log!(log, Level::Notice, "role {role:?}");
         let key = read_key(&cfg, log);
-        copy = match (role, node) {
-            (Role::Primary, Some(node)) => serve::run(
+        copy = match (role, node, key) {
+            (Role::Primary, Some(node), key) => serve::run(
                 &cfg,
                 copy,
                 &Identity { node, boot },
@@ -315,46 +313,40 @@ pub fn run(config_path: &Path, log: &Logger) -> Result<(), String> {
                 &interrupt,
                 log,
             ),
-            (Role::Standby, Some(node)) => {
-                if let Some(key) = key {
-                    let (store, header, conns) = match copy {
-                        Copy::Replica {
-                            store,
-                            header,
-                            conns,
-                        } => (store, header, conns),
-                        _ => (
-                            Store::default(),
-                            Header::empty(node, boot),
-                            Vec::new(),
-                        ),
-                    };
-                    let sb = Standby::new(
-                        key,
-                        node,
-                        boot,
-                        ids::random_fill,
-                        store,
-                        header,
-                        log.clone(),
-                    )
-                    .with_conns(conns);
-                    let (store, header, conns) =
-                        standby::run(&cfg, sb, &interrupt);
+            (Role::Standby, Some(node), Some(key)) => {
+                let (store, header, conns) = match copy {
                     Copy::Replica {
                         store,
                         header,
                         conns,
-                    }
-                } else {
-                    crate::notify::ready(log);
-                    while !interrupt.wait(Duration::from_secs(3600)) {}
-                    copy
+                    } => (store, header, conns),
+                    _ => (
+                        Store::default(),
+                        Header::empty(node, boot),
+                        Vec::new(),
+                    ),
+                };
+                let sb = Standby::new(
+                    key,
+                    node,
+                    boot,
+                    ids::random_fill,
+                    store,
+                    header,
+                    log.clone(),
+                )
+                .with_conns(conns);
+                let (store, header, conns) = standby::run(&cfg, sb, &interrupt);
+                Copy::Replica {
+                    store,
+                    header,
+                    conns,
                 }
             }
+            // Idle, or a standby without the key of the link.
             _ => {
                 crate::notify::ready(log);
-                while !interrupt.wait(Duration::from_secs(3600)) {}
+                interrupt.park();
                 copy
             }
         };
@@ -368,7 +360,7 @@ pub fn run(config_path: &Path, log: &Logger) -> Result<(), String> {
                     "keeping the old configuration: {e}"
                 ),
             },
-            Some(Reason::Role | Reason::Restart | Reason::Link) | None => {}
+            Some(Reason::Restart) | None => {}
         }
     }
     truenas_ros::log!(log, Level::Notice, "stopped");
@@ -396,7 +388,7 @@ fn role_watcher(interrupt: &Interrupt, watched: &Mutex<Watched>) {
         }
         if differ >= ROLE_READINGS {
             differ = 0;
-            interrupt.raise(Reason::Role);
+            interrupt.raise(Reason::Restart);
         }
     }
 }

@@ -2820,6 +2820,8 @@ bool fsp_set_smb_fname(struct files_struct *fsp,
 	if (smb_fname_old != NULL) {
 		smb_fname_fsp_unlink(smb_fname_old);
 		TALLOC_FREE(smb_fname_old);
+		/* TrueNAS: the new name of an open handle */
+		truenas_hastate_renamed(fsp);
 	}
 
 	return true;

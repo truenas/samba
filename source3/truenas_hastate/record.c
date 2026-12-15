@@ -231,15 +231,27 @@ void tn_baseline(struct files_struct *fsp)
 	fsp->hastate_change_cookie = fsp->fsp_name->st.st_ex_change_cookie;
 }
 
+/*
+ * True if the record of fsp is dirty. During a wait, the record of a
+ * flushed handle stays dirty if the standby has a dirty record of it. Only
+ * the tick, a disconnect and the exit send the clean record. Without this,
+ * each wait sends the clean records of other flushed handles, and the next
+ * change of each of these handles waits too.
+ */
+static bool tn_put_dirty(struct files_struct *fsp)
+{
+	if (tn_is(fsp, TRUENAS_FSP_HA_DIRTY)) {
+		return true;
+	}
+	return tn_c.keep_dirty && tn_is(fsp, TRUENAS_FSP_HA_STANDBY_DIRTY);
+}
+
 static uint32_t tn_fsp_flags(struct files_struct *fsp)
 {
 	uint32_t flags = 0;
 
-	if (tn_is(fsp, TRUENAS_FSP_HA_DIRTY)) {
+	if (tn_put_dirty(fsp)) {
 		flags |= TRUENAS_DURABLE_DIRTY;
-	}
-	if (tn_is(fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE)) {
-		flags |= TRUENAS_DURABLE_LOCKS_UNSTABLE;
 	}
 	if (tn_is(fsp, TRUENAS_FSP_HA_SYNC_ALWAYS)) {
 		flags |= TRUENAS_DURABLE_SYNC_ALWAYS;
@@ -288,6 +300,16 @@ int tn_put_record(struct smbhad_batch *b,
 			    fsp_str_dbg(fsp),
 			    smbhad_last_error());
 	}
+	tn_set(fsp,
+	       TRUENAS_FSP_HA_PUT_DIRTY,
+	       (ret == TN_PUT_OK) && (flags & TRUENAS_DURABLE_DIRTY));
+	if (!tn_is(fsp, TRUENAS_FSP_HA_PUT_DIRTY)) {
+		/*
+		 * After a clean record or a delete, the standby can have no
+		 * dirty record of fsp.
+		 */
+		tn_set(fsp, TRUENAS_FSP_HA_STANDBY_DIRTY, false);
+	}
 	TALLOC_FREE(frame);
 	return ret;
 }
@@ -296,7 +318,7 @@ int tn_put_record(struct smbhad_batch *b,
 int tn_put_marker(struct smbhad_batch *b, const struct tn_marker *m)
 {
 	struct truenas_durable_record r = {
-		.flags = TRUENAS_DURABLE_DELETE_PENDING,
+		.flags = m->flags,
 		.servicepath = m->servicepath,
 		.base_name = m->base_name,
 		.fsid = m->fsid,
@@ -304,6 +326,9 @@ int tn_put_marker(struct smbhad_batch *b, const struct tn_marker *m)
 		.extid = m->file_id.extid,
 		.name_hash = m->name_hash,
 		.persistent_id = m->id,
+		.client_guid = m->client_guid,
+		.lease_key = m->lease_key,
+		.lease_epoch = m->lease_epoch,
 	};
 	int ret;
 

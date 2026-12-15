@@ -257,6 +257,13 @@ NTSTATUS schedule_aio_write_and_X(connection_struct *conn,
 		return NT_STATUS_FILE_LOCK_CONFLICT;
 	}
 
+	/*
+	 * TrueNAS: break the read caching before the write starts, see
+	 * truenas_hastate_read_break().
+	 */
+	contend_level2_oplocks_begin(fsp, LEVEL2_CONTEND_WRITE);
+	contend_level2_oplocks_end(fsp, LEVEL2_CONTEND_WRITE);
+
 	aio_ex->nbyte = numtowrite;
 	aio_ex->offset = startpos;
 	prepare_file_modified(fsp, &aio_ex->modified_state);
@@ -279,10 +286,6 @@ NTSTATUS schedule_aio_write_and_X(connection_struct *conn,
 	}
 
 	aio_ex->smbreq = talloc_move(aio_ex, &smbreq);
-
-	/* This should actually be improved to span the write. */
-	contend_level2_oplocks_begin(fsp, LEVEL2_CONTEND_WRITE);
-	contend_level2_oplocks_end(fsp, LEVEL2_CONTEND_WRITE);
 
 	if (!aio_ex->write_through && !lp_sync_always(SNUM(fsp->conn))
 	    && fsp->fsp_flags.aio_write_behind)
