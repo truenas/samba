@@ -382,17 +382,11 @@ static bool zfs_inherit_acls(vfs_handle_struct *handle,
 
 static int create_zfs_connectpath(vfs_handle_struct *handle,
 				  struct zfs_core_config_data *config,
-				  const char *user)
+				  const char *user,
+				  const char *path_template)
 {
 	bool do_chown;
 	int rv;
-
-	if (access(handle->conn->connectpath, F_OK) == 0) {
-		DBG_INFO("Connectpath for %s already exists. "
-			 "skipping dataset creation\n",
-			 handle->conn->connectpath);
-		return 0;
-	}
 
 	/*
 	 * A missing connectpath means a user without a dataset only if the
@@ -401,12 +395,57 @@ static int create_zfs_connectpath(vfs_handle_struct *handle,
 	 * would be created in whatever is mounted above the path.
 	 */
 	if (config->share_dataset == NULL) {
+		if (access(handle->conn->connectpath, F_OK) == 0) {
+			return 0;
+		}
 		DBG_ERR("%s: zfs_core:share_dataset is not set, so the "
 			"dataset of the share is not known. Not creating a "
 			"dataset.\n",
 			handle->conn->connectpath);
 		errno = ENOENT;
 		return -1;
+	}
+
+	/*
+	 * A path without a macro such as %U is the same for every user. It is
+	 * never removed.
+	 */
+	if (strchr(path_template, '%') == NULL) {
+		if (access(handle->conn->connectpath, F_OK) == 0) {
+			DBG_INFO("Connectpath for %s already exists. "
+				 "skipping dataset creation\n",
+				 handle->conn->connectpath);
+			return 0;
+		}
+	} else if (rmdir(handle->conn->connectpath) != 0) {
+		/*
+		 * rmdir() removes only an empty directory and not a symlink. A
+		 * directory with files is never the mountpoint of a dataset.
+		 * It is served read-only so that the user can copy the files
+		 * out.
+		 */
+		switch (errno) {
+		case ENOENT:
+			break;
+		case ENOTDIR:
+			DBG_ERR("%s: unexpected file type. "
+				"Refusing the connection.\n",
+				handle->conn->connectpath);
+			errno = ENODEV;
+			return -1;
+		case ENOTEMPTY:
+			DBG_WARNING("%s: the path is a directory with files, "
+				    "not a dataset. Serving it read-only.\n",
+				    handle->conn->connectpath);
+			handle->conn->internal_tcon_flags |=
+				TCON_FLAG_READ_ONLY;
+			return 0;
+		default:
+			DBG_INFO("Connectpath for %s already exists. "
+				 "skipping dataset creation\n",
+				 handle->conn->connectpath);
+			return 0;
+		}
 	}
 
 	DBG_ERR("preparing to create: %s\n", handle->conn->connectpath);
@@ -656,7 +695,8 @@ static int zfs_core_renameat(vfs_handle_struct *handle,
  *
  * Returns true on success or if no fix is needed, false on error.
  */
-static bool zfs_fix_connectpath_for_upn(vfs_handle_struct *handle)
+static bool zfs_fix_connectpath_for_upn(vfs_handle_struct *handle,
+					const char *path_template)
 {
 	const char *sanitized =
 		handle->conn->session_info->unix_info->sanitized_username;
@@ -672,35 +712,25 @@ static bool zfs_fix_connectpath_for_upn(vfs_handle_struct *handle)
 	 */
 	const char *account =
 		handle->conn->session_info->info->account_name;
-	const char *path_template = NULL;
 	char *lower_account = NULL;
 	char *corrected = NULL;
 
-	if (account == NULL || sanitized == NULL) {
+	/*
+	 * %U is made from these names. An empty one can leave a path that all
+	 * users share.
+	 */
+	if ((account == NULL) || (sanitized == NULL) ||
+	    (account[0] == '\0') || (sanitized[0] == '\0')) {
 		DBG_ERR("Missing account info for %s: account_name=%s "
 			"sanitized_username=%s\n",
 			handle->conn->connectpath,
 			account ? account : "<null>",
 			sanitized ? sanitized : "<null>");
+		errno = EINVAL;
 		return false;
 	}
 	if (strcasecmp_m(account, sanitized) == 0) {
 		return true;
-	}
-
-	/*
-	 * Use lpcfg_noop_substitution() to get the raw path template before
-	 * any macro expansion.  loadparm_s3_global_substitution() would
-	 * expand %U to the (mangled) sanitized_username via the current user
-	 * context set by set_current_user_info(), making the %U check below
-	 * always fail.
-	 */
-	path_template = lp_path(talloc_tos(), lpcfg_noop_substitution(),
-				SNUM(handle->conn));
-	if (path_template == NULL) {
-		DBG_ERR("Failed to get path template for share %s\n",
-			handle->conn->connectpath);
-		return false;
 	}
 	if (strstr(path_template, "%U") == NULL) {
 		return true;
@@ -792,6 +822,8 @@ static bool zfs_core_ds_in_share(vfs_handle_struct *handle,
  *
  * The mount table does not tell that directory from one that never had a
  * dataset, so a connectpath that is not the root of a mount is refused.
+ * The exception is a directory with files. create_zfs_connectpath() makes
+ * its connection read-only.
  *
  * Returns false with errno set if the connection has to be refused.
  */
@@ -812,7 +844,8 @@ static bool zfs_core_user_ds_mounted(vfs_handle_struct *handle,
 			connectpath, strerror(errno));
 		return false;
 	}
-	if (!is_root) {
+	if (!is_root &&
+	    !(handle->conn->internal_tcon_flags & TCON_FLAG_READ_ONLY)) {
 		DBG_ERR("%s: the path is not the mountpoint of a dataset: "
 			"its dataset is not mounted, or it is a directory "
 			"without a dataset. Refusing the connection.\n",
@@ -828,6 +861,7 @@ static int zfs_core_connect(struct vfs_handle_struct *handle,
 			    const char *service, const char *user)
 {
 	struct zfs_core_config_data *config = NULL;
+	const char *path_template = NULL;
 	int ret;
 	int saved_errno;
 	const char *base_quota_str = NULL;
@@ -862,10 +896,21 @@ static int zfs_core_connect(struct vfs_handle_struct *handle,
 	}
 
 	if (config->zfs_auto_create) {
-		if (!zfs_fix_connectpath_for_upn(handle)) {
+		/*
+		 * The path of the share before its macros are expanded. The
+		 * global substitution would expand them for the current user.
+		 */
+		path_template = lp_path(talloc_tos(), lpcfg_noop_substitution(),
+					SNUM(handle->conn));
+		if (path_template == NULL) {
+			errno = ENOMEM;
 			goto disconnect_out;
 		}
-		ret = create_zfs_connectpath(handle, config, user);
+		if (!zfs_fix_connectpath_for_upn(handle, path_template)) {
+			goto disconnect_out;
+		}
+		ret = create_zfs_connectpath(handle, config, user,
+					     path_template);
 		if (ret < 0) {
 			goto disconnect_out;
 		}

@@ -151,6 +151,10 @@ NTSTATUS check_user_share_access(connection_struct *conn,
 		return NT_STATUS_ACCESS_DENIED;
 	}
 
+	if (conn->internal_tcon_flags & TCON_FLAG_READ_ONLY) {
+		readonly_share = true;
+	}
+
 	share_access = create_share_access_mask(snum,
 					readonly_share,
 					session_info->security_token);

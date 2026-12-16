@@ -331,6 +331,21 @@ static NTSTATUS create_connection_session_info(struct smbd_server_connection *sc
 {
 	struct auth_session_info *result;
 
+	/*
+	 * TrueNAS: zfs_core creates a dataset for each user of a share with
+	 * zfs_core:zfs_auto_create. Guest and anonymous users have none.
+	 * They are refused even with "guest ok" or "guest only".
+	 */
+	if (lp_parm_bool(snum, "zfs_core", "zfs_auto_create", false) &&
+	    (lp_guest_only(snum) ||
+	     (security_session_user_level(session_info, NULL) <
+	      SECURITY_USER))) {
+		DBG_WARNING("guest user not permitted to access this share "
+			    "with zfs_core:zfs_auto_create (%s)\n",
+			    lp_const_servicename(snum));
+		return NT_STATUS_ACCESS_DENIED;
+	}
+
         if (lp_guest_only(snum)) {
                 return make_session_info_guest(mem_ctx, presult);
         }
