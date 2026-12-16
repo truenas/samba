@@ -195,6 +195,9 @@ uint64_t smb_zfs_disk_free(uint64_t mnt_id,
  * created there: the call fails with errno EXDEV unless the ancestor is in
  * `root_dataset` or in a dataset below it.
  *
+ * If a dataset of that name exists but is not mounted, the call fails with
+ * errno ENODEV.
+ *
  * @param[in]	mem_ctx			memory context for the returned
  *					array itself
  * @para[in]	path			path to be created.
