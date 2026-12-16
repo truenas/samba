@@ -307,7 +307,7 @@ static struct tevent_req *smbd_smb2_close_send(TALLOC_CTX *mem_ctx,
 	}
 
 	/* TrueNAS: a CLOSE also waits for file I/O of the reactors. */
-	ros_busy = smbd_smb2_ros_file_busy(in_fsp);
+	ros_busy = smbd_smb2_ros_file_jobs(in_fsp, true, NULL);
 
 	if (in_fsp->num_aio_requests != 0 || ros_busy) {
 		struct tevent_req *subreq;

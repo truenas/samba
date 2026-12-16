@@ -2743,6 +2743,153 @@ static bool test_durable_open_open2_lease_breaking(
 	return ret;
 }
 
+/*
+ * Open with a lease, break it from another tree and disconnect without an
+ * acknowledgment. Then reconnect and break the lease again.
+ *
+ * The client can have missed the break, so the server must not give the lease
+ * back if another client wrote the file. If no client wrote it, the server can
+ * close the open, as MS-SMB2 3.3.7.1 says, or keep it. If it keeps the open, a
+ * later break must reach the client.
+ */
+static bool test_durable_open_reopen_breaking(struct torture_context *tctx,
+					      struct smb2_tree *tree1,
+					      struct smb2_tree *tree2,
+					      const char *state,
+					      const char *break_to)
+{
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	struct smbcli_options options = tree1->session->transport->options;
+	uint64_t session = smb2cli_session_current_id(
+		tree1->session->smbXcli);
+	struct smb2_create io1, io2;
+	struct smb2_lease ls;
+	struct smb2_request *req = NULL;
+	struct smb2_handle h1;
+	struct smb2_handle h2 = {{0}};
+	NTSTATUS status;
+	char fname[256];
+	bool ret = true;
+	bool write_caching = smb2_util_lease_state(state) & SMB2_LEASE_WRITE;
+	uint64_t lease = random();
+	uint32_t caps;
+
+	caps = smb2cli_conn_server_capabilities(tree1->session->transport->conn);
+	if (!(caps & SMB2_CAP_LEASING)) {
+		torture_skip(tctx, "leases are not supported");
+	}
+
+	snprintf(fname, 256, "durable_open_reopen_breaking_%s.dat",
+		 generate_random_str(tctx, 8));
+	smb2_util_unlink(tree1, fname);
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+	lease_break_info.lease_skip_ack = true;
+	tree1->session->transport->lease.handler = torture_lease_handler;
+	tree1->session->transport->lease.private_data = tree1;
+
+	smb2_lease_create(&io1, &ls, false /* dir */, fname, lease,
+			  smb2_util_lease_state(state));
+	io1.in.durable_open = true;
+	status = smb2_create(tree1, mem_ctx, &io1);
+	CHECK_STATUS(status, NT_STATUS_OK);
+	h1 = io1.out.file.handle;
+	CHECK_VAL(io1.out.durable_open, true);
+	CHECK_VAL(io1.out.lease_response.lease_state,
+		  smb2_util_lease_state(state));
+
+	smb2_oplock_create_share(&io2, fname, smb2_util_share_access("RWD"),
+				 SMB2_OPLOCK_LEVEL_NONE);
+	req = smb2_create_send(tree2, &io2);
+	torture_assert_goto(tctx, req != NULL, ret, done, "smb2_create_send");
+	if (write_caching) {
+		/* The open breaks the write caching and stays pending. */
+		CHECK_BREAK_INFO(state, break_to, lease);
+		while (!req->cancel.can_cancel &&
+		       (req->state <= SMB2_REQUEST_RECV)) {
+			torture_assert_goto(tctx,
+					    tevent_loop_once(tctx->ev) == 0,
+					    ret, done, "tevent_loop_once");
+		}
+		smb2_cancel(req);
+		status = smb2_create_recv(req, mem_ctx, &io2);
+		CHECK_STATUS(status, NT_STATUS_CANCELLED);
+	} else {
+		status = smb2_create_recv(req, mem_ctx, &io2);
+		CHECK_STATUS(status, NT_STATUS_OK);
+		h2 = io2.out.file.handle;
+		/* The write breaks the read caching. */
+		status = smb2_util_write(tree2, h2, "x", 0, 1);
+		CHECK_STATUS(status, NT_STATUS_OK);
+		CHECK_BREAK_INFO(state, break_to, lease);
+	}
+
+	TALLOC_FREE(tree1);
+	if (!torture_smb2_connection_ext(tctx, session, &options, &tree1)) {
+		torture_warning(tctx, "couldn't reconnect, bailing\n");
+		ret = false;
+		goto done;
+	}
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+	tree1->session->transport->lease.handler = torture_lease_handler;
+	tree1->session->transport->lease.private_data = tree1;
+
+	ZERO_STRUCT(io1);
+	io1.in.fname = fname;
+	io1.in.durable_handle = &h1;
+	io1.in.lease_request = &ls;
+	status = smb2_create(tree1, mem_ctx, &io1);
+	if (!write_caching || !NT_STATUS_IS_OK(status)) {
+		CHECK_STATUS(status, NT_STATUS_OBJECT_NAME_NOT_FOUND);
+		smb2_lease_create(&io1, &ls, false /* dir */, fname, lease,
+				  smb2_util_lease_state(state));
+		status = smb2_create(tree1, mem_ctx, &io1);
+		CHECK_STATUS(status, NT_STATUS_OK);
+	}
+	h1 = io1.out.file.handle;
+	CHECK_VAL(io1.out.lease_response.lease_state,
+		  smb2_util_lease_state(state));
+	CHECK_VAL(io1.out.lease_response.lease_flags, 0);
+
+	if (write_caching) {
+		status = smb2_create(tree2, mem_ctx, &io2);
+		CHECK_STATUS(status, NT_STATUS_OK);
+		h2 = io2.out.file.handle;
+	} else {
+		status = smb2_util_write(tree2, h2, "y", 0, 1);
+		CHECK_STATUS(status, NT_STATUS_OK);
+	}
+	CHECK_BREAK_INFO(state, break_to, lease);
+	smb2_util_close(tree1, h1);
+
+ done:
+	smb2_util_close(tree2, h2);
+	smb2_util_unlink(tree2, fname);
+	talloc_free(tree1);
+	talloc_free(tree2);
+	talloc_free(mem_ctx);
+
+	return ret;
+}
+
+static bool test_durable_open_reopen_rh_lease_breaking(
+	struct torture_context *tctx,
+	struct smb2_tree *tree1,
+	struct smb2_tree *tree2)
+{
+	return test_durable_open_reopen_breaking(tctx, tree1, tree2,
+						 "RH", "");
+}
+
+static bool test_durable_open_reopen_rwh_lease_breaking(
+	struct torture_context *tctx,
+	struct smb2_tree *tree1,
+	struct smb2_tree *tree2)
+{
+	return test_durable_open_reopen_breaking(tctx, tree1, tree2,
+						 "RWH", "RH");
+}
+
 /**
  * Open with a batch oplock, disconnect, open in another tree, reconnect.
  *
@@ -3216,6 +3363,10 @@ struct torture_suite *torture_smb2_durable_open_init(TALLOC_CTX *ctx)
 				     test_durable_open_open2_lease);
 	torture_suite_add_2smb2_test(suite, "open2-lease-breaking",
 				     test_durable_open_open2_lease_breaking);
+	torture_suite_add_2smb2_test(suite, "reopen-rh-lease-breaking",
+				     test_durable_open_reopen_rh_lease_breaking);
+	torture_suite_add_2smb2_test(suite, "reopen-rwh-lease-breaking",
+				     test_durable_open_reopen_rwh_lease_breaking);
 	torture_suite_add_2smb2_test(suite, "open2-oplock",
 				     test_durable_open_open2_oplock);
 	torture_suite_add_1smb2_test(suite, "alloc-size",

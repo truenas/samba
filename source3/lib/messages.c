@@ -1421,6 +1421,44 @@ static void messaging_dispatch_rec(struct messaging_context *msg_ctx,
 	}
 }
 
+bool messaging_find_waiting(
+	struct messaging_context *msg_ctx,
+	bool (*filter)(struct messaging_rec *rec, void *private_data),
+	void *private_data)
+{
+	TALLOC_CTX *frame = talloc_stackframe();
+	struct tevent_context *ev = NULL;
+	struct messaging_rec *rec = NULL;
+	bool found = true;
+
+	/*
+	 * Nobody reads messages on this event context, so
+	 * messaging_dispatch_rec() moves each message from the socket to
+	 * posted_msgs.
+	 */
+	ev = samba_tevent_context_init(frame);
+	if (ev == NULL) {
+		goto done;
+	}
+	if (messaging_dgm_register_tevent_context(frame, ev) == NULL) {
+		goto done;
+	}
+	tevent_context_set_wait_timeout(ev, 0);
+	while (tevent_loop_once(ev) == 0) {
+		continue;
+	}
+
+	for (rec = msg_ctx->posted_msgs; rec != NULL; rec = rec->next) {
+		if (filter(rec, private_data)) {
+			goto done;
+		}
+	}
+	found = false;
+done:
+	TALLOC_FREE(frame);
+	return found;
+}
+
 static int mess_parent_dgm_cleanup(void *private_data);
 static void mess_parent_dgm_cleanup_done(struct tevent_req *req);
 

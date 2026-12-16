@@ -271,7 +271,10 @@ NTSTATUS smbd_smb2_ros_delegate(struct smbd_smb2_request *req,
 				const uint8_t *data);
 bool smbd_vfs_plain_rw(struct connection_struct *conn);
 bool smbd_vfs_plain_fsync(struct connection_struct *conn);
-bool smbd_smb2_ros_file_busy(struct files_struct *fsp);
+bool smbd_smb2_ros_file_jobs(struct files_struct *fsp,
+			     bool idle_event,
+			     uint64_t *sync_tag);
+void smbd_smb2_ros_job_sync_tag(struct smbd_smb2_request *req, uint64_t tag);
 bool smbd_smb2_ros_file_block(struct files_struct *fsp,
 			      struct tevent_context *ev,
 			      struct tevent_queue *queue);
@@ -280,6 +283,7 @@ void smbd_smb2_ros_keys_drop(struct smbXsrv_client *client,
 			     uint64_t session_id);
 void smbd_smb2_ros_wait_begin(struct smbd_server_connection *sconn);
 void smbd_smb2_ros_wait_end(struct smbd_server_connection *sconn);
+bool smbd_smb2_ros_inline_running(void);
 
 struct smb_request *smbd_smb2_fake_smb_request(struct smbd_smb2_request *req,
 					       struct files_struct *fsp);

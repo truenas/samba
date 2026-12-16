@@ -42,7 +42,7 @@ pub mod ffi {
     };
     pub use crate::delegate::tn_smbsrv_delegate;
     pub use crate::file::{
-        tn_smbsrv_file_busy, tn_smbsrv_file_close, tn_smbsrv_file_hold,
+        tn_smbsrv_file_close, tn_smbsrv_file_hold, tn_smbsrv_file_jobs,
         tn_smbsrv_file_new, tn_smbsrv_file_seq_bump, tn_smbsrv_file_seq_old,
         tn_smbsrv_file_take_pos, tn_smbsrv_hold_free, tn_smbsrv_hold_seq,
     };
@@ -51,7 +51,7 @@ pub mod ffi {
 
 /// An event kind of `tn_smbros_next()`. The last job of a file ended.
 /// `cookie` is the cookie of `tn_smbsrv_file_new()`. See
-/// `tn_smbsrv_file_busy()`.
+/// `tn_smbsrv_file_jobs()`.
 pub const TN_SMBSRV_IDLE: c_int = TN_SMBROS_UPPER;
 /// An event kind of `tn_smbros_next()`. `buf` is a key that the caller gave
 /// to `tn_smbsrv_session_keys()`. No reactor uses the key now. The caller

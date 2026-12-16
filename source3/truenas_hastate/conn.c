@@ -7,6 +7,8 @@
  */
 
 #include "includes.h"
+#include "smbd/smbd.h"
+#include "smbd/globals.h"
 #include "librpc/gen_ndr/ndr_smbXsrv.h"
 #include "lib/global_contexts.h"
 #include "messages.h"
@@ -33,16 +35,58 @@ void tn_this_process(void)
 	TALLOC_FREE(tn_c.epoch_file);
 	TALLOC_FREE(tn_c.tick_te);
 	TALLOC_FREE(tn_c.idle_te);
-	TALLOC_FREE(tn_c.fde);
+	TALLOC_FREE(tn_c.watch);
 	TALLOC_FREE(tn_c.reconnect_te);
 	TALLOC_FREE(tn_c.marker_te);
 	tn_c = (struct tn_client) { .pid = tevent_cached_getpid() };
 }
 
+/*
+ * The fd event that tn_watch() puts on the connection. A call to the daemon
+ * can fail on a reactor thread, which must not free an fd event.
+ * tn_disconnect() then gives the watch and the socket to the main thread. The
+ * main thread closes the socket only after it freed the fd event, so that a
+ * new connection cannot get the same fd before.
+ */
+struct tn_conn_watch {
+	struct tevent_fd *fde;
+	struct tevent_immediate *im;
+	struct smbhad_conn *conn;
+};
+
+static int tn_conn_watch_destructor(struct tn_conn_watch *w)
+{
+	TALLOC_FREE(w->fde);
+	smbhad_conn_free(w->conn);
+	w->conn = NULL;
+	return 0;
+}
+
+static void tn_conn_watch_free_fn(struct tevent_context *ev,
+				  struct tevent_immediate *im,
+				  void *private_data)
+{
+	struct tn_conn_watch *w = talloc_get_type_abort(
+		private_data, struct tn_conn_watch);
+
+	TALLOC_FREE(w);
+}
+
 void tn_disconnect(void)
 {
-	TALLOC_FREE(tn_c.fde);
-	smbhad_conn_free(tn_c.conn);
+	struct tn_conn_watch *w = tn_c.watch;
+
+	tn_c.watch = NULL;
+	if ((w != NULL) && smbd_smb2_ros_inline_running()) {
+		w->conn = tn_c.conn;
+		tevent_schedule_immediate(w->im,
+					  global_event_context(),
+					  tn_conn_watch_free_fn,
+					  w);
+	} else {
+		TALLOC_FREE(w);
+		smbhad_conn_free(tn_c.conn);
+	}
 	tn_c.conn = NULL;
 	TALLOC_FREE(tn_c.idle_te);
 }
@@ -69,9 +113,10 @@ static void tn_idle_fn(struct tevent_context *ev,
 	if (tn_c.conn == NULL) {
 		return;
 	}
-	/* A process with durable handles keeps its connection. */
+	/* A process with durable handles or clients keeps its connection. */
 	if ((tn_c.pending == NULL) && (tn_c.sconn == NULL) &&
-	    !tn_c.scavenger && (tn_c.last_used + idle <= now)) {
+	    (tn_c.client == NULL) && !tn_c.scavenger &&
+	    (tn_c.last_used + idle <= now)) {
 		tn_disconnect();
 		return;
 	}
@@ -146,6 +191,9 @@ bool tn_connect(uint32_t role)
 	if (tn_c.scavenger && (tn_c.resent_instance != instance)) {
 		tn_resend_disconnected(instance);
 	}
+	if ((tn_c.client != NULL) && (tn_c.conns_instance != instance)) {
+		tn_send_conns();
+	}
 	return (tn_c.conn != NULL);
 }
 
@@ -185,37 +233,78 @@ static void tn_reconnect_fn(struct tevent_context *ev,
 	tn_reconnect_later();
 }
 
-/* The daemon sends nothing unasked. A readable connection is closed. */
+/*
+ * The daemon sends only replies, and the process reads each reply before it
+ * releases the process lock, so a connection that is readable here is closed.
+ */
 static void tn_closed_fn(struct tevent_context *ev,
 			 struct tevent_fd *fde,
 			 uint16_t flags,
 			 void *private_data)
 {
+	struct tn_conn_watch *w = talloc_get_type_abort(
+		private_data, struct tn_conn_watch);
+	ssize_t ret;
+	char c;
+
+	if (w != tn_c.watch) {
+		/* A reactor disconnected, and the immediate frees w next. */
+		tevent_fd_set_flags(fde, 0);
+		return;
+	}
+	ret = recv(smbhad_conn_fd(tn_c.conn), &c, 1, MSG_PEEK | MSG_DONTWAIT);
+	if ((ret == -1) && (errno == EAGAIN)) {
+		/* The event was for a reply that a reactor read. */
+		return;
+	}
 	DBG_NOTICE("truenas_smbhad closed the connection\n");
 	tn_disconnect();
 	tn_reconnect_later();
 }
 
 /*
- * A process with durable handles keeps its connection. The daemon closes
- * all connections when it restarts. The process then connects again. The
- * hello has the new instance, and the process sends its handles again.
+ * A process with durable handles or clients keeps its connection. When the
+ * daemon restarts, it closes all connections, and the process connects again.
+ * The hello then has a new instance, so the process sends its handles and its
+ * client connections again.
  * The daemon also closes a connection that is idle for its idle_timeout_ms.
  * Then the instance is the same, and the process sends nothing again.
  */
 void tn_watch(void)
 {
-	if ((tn_c.fde != NULL) || (tn_c.conn == NULL) ||
+	struct tn_conn_watch *w = NULL;
+
+	if ((tn_c.watch != NULL) || (tn_c.conn == NULL) ||
 	    (tn_c.role != TN_WORKER) ||
-	    ((tn_c.sconn == NULL) && !tn_c.scavenger)) {
+	    ((tn_c.sconn == NULL) && (tn_c.client == NULL) &&
+	     !tn_c.scavenger)) {
 		return;
 	}
-	tn_c.fde = tevent_add_fd(global_event_context(),
-				 NULL,
-				 smbhad_conn_fd(tn_c.conn),
-				 TEVENT_FD_READ,
-				 tn_closed_fn,
-				 NULL);
+	w = talloc_zero(NULL, struct tn_conn_watch);
+	if (w == NULL) {
+		return;
+	}
+	talloc_set_destructor(w, tn_conn_watch_destructor);
+	/*
+	 * Make the immediate first, so that a failure on a reactor thread does
+	 * not have to free an fd event.
+	 */
+	w->im = tevent_create_immediate(w);
+	if (w->im == NULL) {
+		TALLOC_FREE(w);
+		return;
+	}
+	w->fde = tevent_add_fd(global_event_context(),
+			       w,
+			       smbhad_conn_fd(tn_c.conn),
+			       TEVENT_FD_READ,
+			       tn_closed_fn,
+			       w);
+	if (w->fde == NULL) {
+		TALLOC_FREE(w);
+		return;
+	}
+	tn_c.watch = w;
 }
 
 /* The epoch file that the daemon reported, or the configured one. */

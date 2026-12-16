@@ -870,7 +870,11 @@ static ssize_t vfs_io_uring_pwrite_recv(struct tevent_req *req,
 
 struct vfs_io_uring_fsync_state {
 	struct vfs_io_uring_request ur;
+	bool next;
+	struct vfs_aio_state next_aio_state;
 };
+
+static void vfs_io_uring_fsync_next_done(struct tevent_req *subreq);
 
 static void vfs_io_uring_fsync_completion(struct vfs_io_uring_request *cur,
 					  const char *location);
@@ -901,6 +905,27 @@ static struct tevent_req *vfs_io_uring_fsync_send(struct vfs_handle_struct *hand
 	if (req == NULL) {
 		return NULL;
 	}
+
+	if (ev != handle->conn->sconn->ev_ctx) {
+		struct tevent_req *subreq = NULL;
+
+		/*
+		 * TrueNAS: the ring reports a completion only to the event
+		 * loop of the connection, so a caller that waits on its own
+		 * event loop, such as smb_vfs_fsync_sync(), would wait
+		 * forever. The next module does this fsync instead.
+		 */
+		state->next = true;
+		subreq = SMB_VFS_NEXT_FSYNC_SEND(state, ev, handle, fsp);
+		if (tevent_req_nomem(subreq, req)) {
+			return tevent_req_post(req, ev);
+		}
+		tevent_req_set_callback(subreq,
+					vfs_io_uring_fsync_next_done,
+					req);
+		return req;
+	}
+
 	if (config->async_ops & IO_URING_ASYNC_FSYNC) {
 		state->ur.sqe_flags |= IOSQE_ASYNC;
 	}
@@ -951,11 +976,40 @@ static void vfs_io_uring_fsync_completion(struct vfs_io_uring_request *cur,
 	tevent_req_done(cur->req);
 }
 
+static void vfs_io_uring_fsync_next_done(struct tevent_req *subreq)
+{
+	struct tevent_req *req = tevent_req_callback_data(
+		subreq, struct tevent_req);
+	struct vfs_io_uring_fsync_state *state = tevent_req_data(
+		req, struct vfs_io_uring_fsync_state);
+	int ret;
+
+	ret = SMB_VFS_FSYNC_RECV(subreq, &state->next_aio_state);
+	TALLOC_FREE(subreq);
+	if (ret == -1) {
+		int err = state->next_aio_state.error;
+
+		tevent_req_error(req, (err != 0) ? err : EIO);
+		return;
+	}
+	tevent_req_done(req);
+}
+
 static int vfs_io_uring_fsync_recv(struct tevent_req *req,
 			      struct vfs_aio_state *vfs_aio_state)
 {
 	struct vfs_io_uring_fsync_state *state = tevent_req_data(
 		req, struct vfs_io_uring_fsync_state);
+
+	if (state->next) {
+		if (tevent_req_is_unix_error(req, &vfs_aio_state->error)) {
+			tevent_req_received(req);
+			return -1;
+		}
+		*vfs_aio_state = state->next_aio_state;
+		tevent_req_received(req);
+		return 0;
+	}
 
 	SMBPROFILE_BYTES_ASYNC_END(state->ur.profile_bytes);
 	vfs_aio_state->duration = nsec_time_diff(&state->ur.end_time,

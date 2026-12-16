@@ -526,6 +526,13 @@ NTSTATUS schedule_aio_smb2_write(connection_struct *conn,
 		return NT_STATUS_FILE_LOCK_CONFLICT;
 	}
 
+	/*
+	 * TrueNAS: the standby must have the break markers before the write
+	 * starts.
+	 */
+	contend_level2_oplocks_begin(fsp, LEVEL2_CONTEND_WRITE);
+	contend_level2_oplocks_end(fsp, LEVEL2_CONTEND_WRITE);
+
 	aio_ex->nbyte = in_data.length;
 	aio_ex->offset = in_offset;
 	prepare_file_modified(fsp, &aio_ex->modified_state);
@@ -551,10 +558,6 @@ NTSTATUS schedule_aio_smb2_write(connection_struct *conn,
 	* smbreq are children of smbreq->smb2req. */
 	aio_ex->smbreq = smbreq;
 	smbreq->async_priv = aio_ex;
-
-	/* This should actually be improved to span the write. */
-	contend_level2_oplocks_begin(fsp, LEVEL2_CONTEND_WRITE);
-	contend_level2_oplocks_end(fsp, LEVEL2_CONTEND_WRITE);
 
 	/*
 	 * We don't want to do write behind due to ownership

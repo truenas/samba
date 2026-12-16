@@ -126,27 +126,35 @@ static void smbd_smb2_flush_done(struct tevent_req *subreq);
 static NTSTATUS smbd_smb2_flush_delegate(struct smbd_smb2_flush_state *state)
 {
 	files_struct *fsp = state->fsp;
+	NTSTATUS status;
 
 	/*
 	 * The reactor calls fsync(2) on the descriptor. That must do what
-	 * SMB_VFS_FSYNC_SEND() does. With HA state, smbd flushes the file
-	 * itself because smbd_smb2_flush_done() records the flush.
+	 * SMB_VFS_FSYNC_SEND() does. With HA state, a successful fsync raises
+	 * the sync tag of the file, and a later tick then marks the handles
+	 * clean.
 	 */
 	if (!smbd_smb2_ros_delegable(state->smb2req) ||
 	    fsp_is_alternate_stream(fsp) ||
 	    !smbd_vfs_plain_fsync(fsp->conn) ||
-	    truenas_hastate_enabled())
+	    !truenas_hastate_flush_delegable(fsp))
 	{
 		return NT_STATUS_RETRY;
 	}
 
-	return smbd_smb2_ros_delegate(state->smb2req,
-				      fsp,
-				      SMB2_OP_FLUSH,
-				      0,
-				      0,
-				      0,
-				      NULL);
+	status = smbd_smb2_ros_delegate(state->smb2req,
+					fsp,
+					SMB2_OP_FLUSH,
+					0,
+					0,
+					0,
+					NULL);
+	if (NT_STATUS_IS_OK(status)) {
+		smbd_smb2_ros_job_sync_tag(
+			state->smb2req,
+			truenas_hastate_flush_delegated(fsp));
+	}
+	return status;
 }
 
 static struct tevent_req *smbd_smb2_flush_send(TALLOC_CTX *mem_ctx,

@@ -115,6 +115,16 @@ struct tevent_req *messaging_read_send(TALLOC_CTX *mem_ctx,
 int messaging_read_recv(struct tevent_req *req, TALLOC_CTX *mem_ctx,
 			struct messaging_rec **presult);
 
+/*
+ * TrueNAS: returns true if filter accepts a message that this process did not
+ * handle yet, and also if the messages cannot be read. The main event loop
+ * still handles each message later.
+ */
+bool messaging_find_waiting(
+	struct messaging_context *msg_ctx,
+	bool (*filter)(struct messaging_rec *rec, void *private_data),
+	void *private_data);
+
 int messaging_cleanup(struct messaging_context *msg_ctx, pid_t pid);
 
 bool messaging_parent_dgm_cleanup_init(struct messaging_context *msg);
