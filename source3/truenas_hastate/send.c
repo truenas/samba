@@ -29,6 +29,8 @@ void tn_unlink_pending(struct tn_pending *p)
 		tn_c.num_deletes -= 1;
 	} else if ((p->fsp != NULL) && (p->fsp->hastate_pending == p)) {
 		p->fsp->hastate_pending = NULL;
+	} else if ((p->marker != NULL) && (p->marker->pending == p)) {
+		p->marker->pending = NULL;
 	}
 	TALLOC_FREE(p);
 }
@@ -133,6 +135,7 @@ void tn_pending_to_delete(struct tn_pending *p)
 {
 	p->fsp->hastate_pending = NULL;
 	p->fsp = NULL;
+	p->sync_tag = 0;
 	tn_c.num_deletes += 1;
 	tn_check_deletes();
 }
@@ -143,10 +146,8 @@ void tn_mark_marker(struct tn_marker *m)
 	struct tn_pending *p = NULL;
 
 	tn_this_process();
-	for (p = tn_c.pending; p != NULL; p = p->next) {
-		if (p->marker == m) {
-			return;
-		}
+	if (m->pending != NULL) {
+		return;
 	}
 	p = talloc_zero(NULL, struct tn_pending);
 	if (p == NULL) {
@@ -154,20 +155,16 @@ void tn_mark_marker(struct tn_marker *m)
 	}
 	p->id = m->id;
 	p->marker = m;
+	m->pending = p;
 	DLIST_ADD_END(tn_c.pending, p);
 	tn_arm_tick();
 }
 
-/* The file of marker m has no delete token for its name. Delete m. */
+/* Deletes marker m, which no record needs any more. */
 void tn_drop_marker(struct tn_marker *m)
 {
-	struct tn_pending *p = NULL, *next = NULL;
-
-	for (p = tn_c.pending; p != NULL; p = next) {
-		next = p->next;
-		if (p->marker == m) {
-			tn_unlink_pending(p);
-		}
+	if (m->pending != NULL) {
+		tn_unlink_pending(m->pending);
 	}
 	tn_mark_delete(m->id);
 	DLIST_REMOVE(tn_c.markers, m);
@@ -180,7 +177,7 @@ void tn_drop_marker(struct tn_marker *m)
  * of fsp. Only the last message has the sync level.
  * The daemon applies the messages of a connection in order. After each
  * message, mark its handles as sent and remove their entries from the
- * pending list. Keep the entries of handles with unstable locks.
+ * pending list. Keep the entries that wait for a flush.
  */
 bool tn_submit(uint32_t sync,
 	       struct files_struct *fsp,
@@ -188,8 +185,10 @@ bool tn_submit(uint32_t sync,
 {
 	struct tn_pending *p = tn_c.pending;
 	int fsp_put = TN_PUT_FAILED;
+	bool wait = (sync == TN_SYNC_REMOTE);
 	bool last = false;
 
+	tn_c.keep_dirty = wait;
 	while (!last) {
 		struct smbhad_batch *b = smbhad_batch_new();
 		struct tn_pending *q = NULL, *next = NULL;
@@ -240,6 +239,7 @@ bool tn_submit(uint32_t sync,
 			tn_failed("sending to truenas_smbhad", ret);
 		}
 		if (!ok || (ret != 0)) {
+			tn_c.keep_dirty = false;
 			return false;
 		}
 		tn_c.last_used = time(NULL);
@@ -247,7 +247,7 @@ bool tn_submit(uint32_t sync,
 		for (q = tn_c.pending; q != p; q = next) {
 			next = q->next;
 			if ((fsp != NULL) && (q->fsp == fsp)) {
-				if (last) {
+				if (last && (q->sync_tag == 0)) {
 					tn_unlink_pending(q);
 				}
 				continue;
@@ -257,9 +257,15 @@ bool tn_submit(uint32_t sync,
 				continue;
 			}
 			tn_set(q->fsp, TRUENAS_FSP_HA_SENT, !q->deleted);
-			if (!q->deleted &&
-			    tn_is(q->fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE)) {
-				/* pending until the locks are stable */
+			if (wait && last &&
+			    tn_is(q->fsp, TRUENAS_FSP_HA_PUT_DIRTY)) {
+				/* The standby has it, or its copy is fenced. */
+				tn_set(q->fsp,
+				       TRUENAS_FSP_HA_STANDBY_DIRTY,
+				       true);
+			}
+			if (!q->deleted && (q->sync_tag != 0)) {
+				/* The tick ends the wait for the flush. */
 				continue;
 			}
 			tn_unlink_pending(q);
@@ -267,7 +273,11 @@ bool tn_submit(uint32_t sync,
 	}
 	if (fsp != NULL) {
 		tn_set(fsp, TRUENAS_FSP_HA_SENT, fsp_put == TN_PUT_OK);
+		if (wait && tn_is(fsp, TRUENAS_FSP_HA_PUT_DIRTY)) {
+			tn_set(fsp, TRUENAS_FSP_HA_STANDBY_DIRTY, true);
+		}
 	}
+	tn_c.keep_dirty = false;
 	return true;
 }
 
@@ -279,18 +289,15 @@ static void tn_tick_fn(struct tevent_context *ev,
 	struct tn_pending *p = NULL;
 
 	tn_c.tick_te = NULL;
-	tn_c.tick += 1;
 	/* A wait that a path without truenas_hastate_settle() left */
 	truenas_hastate_settle();
 	if (tn_c.pending == NULL) {
 		return;
 	}
-	/* Locks without a change for one full tick are stable again. */
 	for (p = tn_c.pending; p != NULL; p = p->next) {
-		if ((p->fsp != NULL) &&
-		    tn_is(p->fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE) &&
-		    (p->fsp->hastate_lock_tick + 1 < tn_c.tick)) {
-			tn_set(p->fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE, false);
+		if ((p->fsp != NULL) && (p->sync_tag != 0)) {
+			/* This can add entries at the end of the list. */
+			tn_clean_synced(p->fsp);
 		}
 	}
 	if (!tn_connect(TN_WORKER) ||
@@ -314,6 +321,10 @@ NTSTATUS tn_promise(struct files_struct *fsp)
 	int i;
 
 	tn_this_process();
+	if (share_mode_lock_held()) {
+		/* Other processes wait for the lock until the standby replies. */
+		DBG_ERR("waits for the standby under a share mode lock\n");
+	}
 	for (i = 0; i < 2; i++) {
 		fresh = (tn_c.conn == NULL);
 		if (tn_connect(TN_WORKER) &&
@@ -345,7 +356,9 @@ static struct files_struct *tn_resubmit_fn(struct files_struct *fsp,
 	struct tn_resubmit_state *state = private_data;
 
 	if (tn_recorded(fsp)) {
-		tn_set(fsp, TRUENAS_FSP_HA_SENT, false);
+		tn_set(fsp,
+		       TRUENAS_FSP_HA_SENT | TRUENAS_FSP_HA_STANDBY_DIRTY,
+		       false);
 		tn_mark(fsp);
 		state->count += 1;
 	}
@@ -438,6 +451,7 @@ struct tn_resend_state {
 	const char *share;
 	uint64_t fsid;
 	bool have_fsid;
+	bool unchanged;
 	bool sent;
 	bool ok;
 };
@@ -471,6 +485,9 @@ static void tn_resend_locked_fn(struct share_mode_lock *lck,
 	if (st->zc->flags & TRUENAS_ZFS_DURABLE_DIRTY) {
 		rec.flags |= TRUENAS_DURABLE_DIRTY;
 	}
+	if (st->zc->flags & TRUENAS_ZFS_DURABLE_SYNC_ALWAYS) {
+		rec.flags |= TRUENAS_DURABLE_SYNC_ALWAYS;
+	}
 	rec.change_cookie = st->zc->change_cookie;
 	rec.servicepath = st->cookie->servicepath;
 	rec.base_name = st->cookie->base_name;
@@ -479,7 +496,7 @@ static void tn_resend_locked_fn(struct share_mode_lock *lck,
 	rec.write_time_forced = st->cookie->write_time_forced;
 
 	/* Without the fsid, a restore cannot check the file. */
-	encoded = st->have_fsid;
+	encoded = st->have_fsid && st->unchanged;
 	if (encoded && (e.op_type == LEASE_OPLOCK)) {
 		uint32_t state = 0, to_requested = 0, to_required = 0;
 		uint16_t version = 0, epoch = 0;
@@ -519,7 +536,7 @@ static void tn_resend_locked_fn(struct share_mode_lock *lck,
 	st->ok = tn_send_one(st->share,
 			     global->open_persistent_id,
 			     encoded ? &rec : NULL);
-	st->sent = st->ok;
+	st->sent = st->ok && encoded;
 	TALLOC_FREE(frame);
 }
 
@@ -536,6 +553,7 @@ static bool tn_resend_one(TALLOC_CTX *mem_ctx,
 		.cookie = &cookie,
 	};
 	enum ndr_err_code ndr_err;
+	SMB_STRUCT_STAT sbuf;
 	struct statfs sfs;
 	char *path = NULL;
 	NTSTATUS status;
@@ -560,9 +578,16 @@ static bool tn_resend_one(TALLOC_CTX *mem_ctx,
 			       "%s/%s",
 			       cookie.servicepath,
 			       cookie.base_name);
+	/*
+	 * zc_durable_refresh() refuses a reconnect if the file changed after
+	 * the disconnect. Such a change also breaks the lease of the open, and
+	 * a new daemon does not get the break marker if its process is gone.
+	 */
 	if (path != NULL) {
 		become_root();
 		st.have_fsid = (statfs(path, &sfs) == 0);
+		st.unchanged = (sys_stat(path, &sbuf, false) == 0) &&
+			       (sbuf.st_ex_change_cookie == zc.change_cookie);
 		unbecome_root();
 	}
 	if (st.have_fsid) {

@@ -18,10 +18,15 @@ use truenas_xdr::{FixedOpaque, VarOpaque, XdrEnum, XdrUnion};
 /// Version of both protocols. Each side sends it in its first message.
 /// Version 2 adds `Op::Synced`, `local::Client::Control`,
 /// `local::Request::MarkSynced` and `local::RehydratePage::synced`.
-pub const VERSION: u32 = 2;
+/// Version 3 adds `Conn`, the replication of the primary's connections,
+/// `local::Request::Conns` and `local::Request::PeerConns`.
+pub const VERSION: u32 = 3;
 
 /// The first replication version with `Op::Synced`.
 pub const SYNCED_VERSION: u32 = 2;
+
+/// The first replication version that carries the primary's connections.
+pub const CONNS_VERSION: u32 = 3;
 
 /// The oldest replication version that a daemon accepts. The primary uses
 /// the lower version of the two daemons, so the controllers of an HA pair
@@ -109,6 +114,22 @@ pub struct Record {
     pub body: VarOpaque,
 }
 
+/// An established TCP connection from a client to the SMB port of a
+/// controller. An IPv4 address is in its IPv4-mapped form.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct Conn {
+    /// The address of the controller.
+    pub local: FixedOpaque<16>,
+    /// The port of the controller.
+    pub local_port: u32,
+    /// The address of the client.
+    pub remote: FixedOpaque<16>,
+    /// The port of the client.
+    pub remote_port: u32,
+}
+
 /// An operation that changes the copy.
 #[derive(XdrUnion, Clone, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -156,19 +177,15 @@ pub const MAX_RECORD_BYTES: usize = 64 << 10;
 /// Encodes `v` as one framed XDR message. `None` if `v` has no encoding or
 /// is larger than `MAX_FRAME`.
 pub fn encode<T: Serialize>(v: &T) -> Option<Vec<u8>> {
-    frame(&truenas_xdr::to_bytes(v).ok()?)
-}
-
-/// Adds the length prefix to an encoded body. Returns `None` if `body` is
-/// larger than `MAX_FRAME`.
-pub fn frame(body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() > MAX_FRAME {
+    // The length goes in front of the body after the encode.
+    let mut out = vec![0; 4];
+    truenas_xdr::to_writer(&mut out, v).ok()?;
+    let body = out.len() - 4;
+    if body > MAX_FRAME {
         return None;
     }
-    let len = u32::try_from(body.len()).ok()?;
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(body);
+    let len = u32::try_from(body).ok()?;
+    out[..4].copy_from_slice(&len.to_be_bytes());
     Some(out)
 }
 
@@ -233,8 +250,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_conn_is_two_mapped_addresses_and_their_ports() {
+        let mut v4 = [0; 16];
+        v4[10..12].copy_from_slice(&[0xff, 0xff]);
+        v4[12..].copy_from_slice(&[10, 220, 85, 204]);
+        let conn = Conn {
+            local: FixedOpaque(v4),
+            local_port: 445,
+            remote: FixedOpaque([0x20; 16]),
+            remote_port: 0xf178,
+        };
+        let bytes = to_bytes(&conn).unwrap();
+        let mut want = v4.to_vec();
+        want.extend_from_slice(&[0, 0, 0x01, 0xbd]);
+        want.extend_from_slice(&[0x20; 16]);
+        want.extend_from_slice(&[0, 0, 0xf1, 0x78]);
+        assert_eq!(bytes, want);
+        assert_eq!(from_bytes::<Conn>(&bytes).unwrap(), conn);
+    }
+
+    #[test]
     fn a_frame_is_a_big_endian_length_then_the_body() {
-        assert_eq!(frame(b"xy").unwrap(), [0, 0, 0, 2, b'x', b'y']);
-        assert!(frame(&vec![0; MAX_FRAME + 1]).is_none());
+        assert_eq!(
+            encode(&Op::Del(5)).unwrap(),
+            [0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 5]
+        );
+        // An opaque body is its length and its bytes.
+        let fits = encode(&VarOpaque(vec![0; MAX_FRAME - 4])).unwrap();
+        assert_eq!(fits.len(), 4 + MAX_FRAME);
+        assert_eq!(fits[..4], (MAX_FRAME as u32).to_be_bytes());
+        assert!(encode(&VarOpaque(vec![0; MAX_FRAME - 3])).is_none());
     }
 }

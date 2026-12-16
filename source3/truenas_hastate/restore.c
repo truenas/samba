@@ -61,6 +61,7 @@ enum tn_restore_result {
 	TN_DROP_CHANGED,
 	TN_DROP_FAILED,
 	TN_DROP_DELETE_PENDING,
+	TN_DROP_LEASE_BREAK,
 	TN_NUM_RESULTS
 };
 
@@ -74,7 +75,15 @@ static const char *tn_result_str[TN_NUM_RESULTS] = {
 	[TN_DROP_CHANGED] = "changed",
 	[TN_DROP_FAILED] = "failed",
 	[TN_DROP_DELETE_PENDING] = "delete on close",
+	[TN_DROP_LEASE_BREAK] = "lease break",
 };
+
+/*
+ * A marker has one of these flags and no oplock type. The record of a handle
+ * can also have TRUENAS_DURABLE_LEASE_BREAK, but it has an oplock type.
+ */
+#define TN_MARKER_FLAGS \
+	(TRUENAS_DURABLE_DELETE_PENDING | TRUENAS_DURABLE_LEASE_BREAK)
 
 struct tn_restore_ctx {
 	struct messaging_context *msg_ctx;
@@ -86,6 +95,8 @@ struct tn_restore_ctx {
 	bool synced;
 	time_t now;
 	unsigned int counts[TN_NUM_RESULTS];
+	/* Counts the restored dirty records that only sync=always kept. */
+	unsigned int kept_sync_always;
 };
 
 /*
@@ -194,7 +205,10 @@ static enum tn_restore_result tn_restore_open(
 	lease_type = tn_lease_type(rec->op_type, rec->lease_state);
 
 	if (rec->flags & TRUENAS_DURABLE_LOCKS_UNSTABLE) {
-		/* Lock changes after this record can be lost. */
+		/*
+		 * An older smbd with "lock promises = first" wrote this
+		 * record, so later lock changes can be missing.
+		 */
 		return TN_DROP_LOCKS;
 	}
 	if ((rec->num_locks != 0) &&
@@ -272,6 +286,10 @@ static enum tn_restore_result tn_restore_open(
 	if (rec->flags & TRUENAS_DURABLE_DIRTY) {
 		/* The reconnect marks the handle as dirty again. */
 		zc.flags |= TRUENAS_ZFS_DURABLE_DIRTY;
+	}
+	if (rec->flags & TRUENAS_DURABLE_SYNC_ALWAYS) {
+		/* tn_resend_disconnected() reads the flag later. */
+		zc.flags |= TRUENAS_ZFS_DURABLE_SYNC_ALWAYS;
 	}
 	zc.change_cookie = st->st_ex_change_cookie;
 	share_name = lp_servicename(mem_ctx,
@@ -486,8 +504,7 @@ static void tn_entry_parse(TALLOC_CTX *mem_ctx, struct tn_entry *e)
 		return;
 	}
 	/* A marker has no handle, see tn_check_file(). */
-	if (!(r->flags & TRUENAS_DURABLE_DELETE_PENDING) &&
-	    !tn_record_valid(r)) {
+	if (!(r->flags & TN_MARKER_FLAGS) && !tn_record_valid(r)) {
 		DBG_WARNING("%s: the record has an unknown value\n",
 			    r->base_name);
 		smbhad_record_free(r);
@@ -553,11 +570,14 @@ static bool tn_same_lease(const struct tn_entry *a, const struct tn_entry *b)
  * than the records of other handles.
  * - A marker: the file has delete on close. Drop all records.
  * - A lease gets the states of its records with the highest epoch.
+ * - A break marker, or its flag in the record of a handle, means that a change
+ *   broke the read caching of a lease. Drop the records of the lease whose
+ *   epoch is not later than the break.
  * - After a reboot or a failover, the file can lack a change that a client
  *   cached. Drop the records of the client of a dirty record, unless the
- *   writer synced its pools before a planned failover. tn_restore_open()
- *   then skips the cookie check of a dirty record and marks its handle
- *   dirty again.
+ *   writer synced its pools before a planned failover or the dataset of
+ *   the record has sync=always. tn_restore_open() then skips the cookie
+ *   check of a dirty record and marks its handle dirty again.
  * - Write caching excludes other leases and oplocks. Drop all records if
  *   one has write caching and other leases or oplocks remain.
  * - A disconnect keeps the byte range locks of one handle only. Drop the
@@ -609,8 +629,29 @@ static void tn_check_file(struct tn_restore_ctx *ctx,
 		}
 	}
 
+	/* A marker has no oplock type, so tn_same_lease() is false for it. */
 	for (i = 0; i < n; i++) {
-		if (ctx->synced || !(e[i].flags & TRUENAS_DURABLE_DIRTY)) {
+		if (!(e[i].flags & TRUENAS_DURABLE_LEASE_BREAK)) {
+			continue;
+		}
+		e[i].result = TN_DROP_LEASE_BREAK;
+		for (j = 0; j < n; j++) {
+			if ((e[j].result == TN_RESTORED) &&
+			    (e[j].op_type == LEASE_OPLOCK) &&
+			    smb2_lease_equal(&e[i].client_guid,
+					     &e[i].lease_key,
+					     &e[j].client_guid,
+					     &e[j].lease_key) &&
+			    ((int16_t)(e[j].lease_epoch -
+				       e[i].lease_epoch) <= 0)) {
+				e[j].result = TN_DROP_LEASE_BREAK;
+			}
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (ctx->synced || !(e[i].flags & TRUENAS_DURABLE_DIRTY) ||
+		    (e[i].flags & TRUENAS_DURABLE_SYNC_ALWAYS)) {
 			continue;
 		}
 		for (j = 0; j < n; j++) {
@@ -667,7 +708,7 @@ static void tn_restore_entry(struct tn_restore_ctx *ctx,
 	const char *share = e->share;
 	int snum = -1;
 
-	if (e->flags & TRUENAS_DURABLE_DELETE_PENDING) {
+	if ((e->flags & TN_MARKER_FLAGS) && (e->op_type == NO_OPLOCK)) {
 		/* a marker, not a handle */
 		TALLOC_FREE(frame);
 		return;
@@ -729,6 +770,10 @@ static void tn_restore_entry(struct tn_restore_ctx *ctx,
 
 	if (res == TN_RESTORED) {
 		(void)smbhad_batch_put(base, share, 0, 0, r);
+		if (!ctx->synced && (e->flags & TRUENAS_DURABLE_DIRTY) &&
+		    (e->flags & TRUENAS_DURABLE_SYNC_ALWAYS)) {
+			ctx->kept_sync_always += 1;
+		}
 	}
 	ctx->counts[res] += 1;
 	smbhad_record_free(r);
@@ -981,6 +1026,26 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 	}
 
 	/*
+	 * truenas_hastate_reset_clients() resets these connections later, and
+	 * the daemon forgets them at the end of the rehydration. An error here
+	 * does not close the connection to the daemon, so the rehydration
+	 * still ends.
+	 */
+	if (tn_c.conn != NULL) {
+		struct smbhad_conn_list *conns = NULL;
+		int ret = smbhad_peer_conns(tn_c.conn, &conns);
+
+		if (ret == 0) {
+			tn_tickle_keep(conns);
+		} else {
+			DBG_WARNING("reading the client connections failed: "
+				    "%s: %s\n",
+				    strerror(ret),
+				    smbhad_last_error());
+		}
+	}
+
+	/*
 	 * Also after an error. The daemon then replaces the copy with the
 	 * records that it received.
 	 */
@@ -998,12 +1063,14 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 			    "copy is cleared\n",
 			    tn_case_str(ctx.how));
 	} else {
-		DBG_WARNING("durable handles after %s: restored %u, dropped %u "
+		DBG_WARNING("durable handles after %s: restored %u "
+		    "(unflushed on sync=always %u), dropped %u "
 		    "(unflushed %u, locks %u, caching conflict %u, "
-		    "expired %u, changed %u, failed %u, delete on close %u) "
-		    "in %" PRIi64 " ms\n",
+		    "expired %u, changed %u, failed %u, delete on close %u, "
+		    "lease break %u) in %" PRIi64 " ms\n",
 		    tn_case_str(ctx.how),
 		    ctx.counts[TN_RESTORED],
+		    ctx.kept_sync_always,
 		    dropped,
 		    ctx.counts[TN_DROP_DIRTY],
 		    ctx.counts[TN_DROP_LOCKS],
@@ -1012,6 +1079,7 @@ void truenas_hastate_restore(struct messaging_context *msg_ctx)
 		    ctx.counts[TN_DROP_CHANGED],
 		    ctx.counts[TN_DROP_FAILED],
 		    ctx.counts[TN_DROP_DELETE_PENDING],
+		    ctx.counts[TN_DROP_LEASE_BREAK],
 		    nsec_time_diff(&t1, &t0) / 1000000);
 	}
 	/* Each child makes its own connection. */

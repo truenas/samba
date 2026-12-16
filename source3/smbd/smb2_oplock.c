@@ -243,6 +243,9 @@ bool remove_oplock(files_struct *fsp)
 
 	DBG_DEBUG("remove_oplock called for %s\n", fsp_str_dbg(fsp));
 
+	/* TrueNAS: this waits for the standby, so it comes before the lock. */
+	truenas_hastate_oplock_break_done(fsp);
+
 	/* Remove the oplock flag from the sharemode. */
 	lck = get_existing_share_mode_lock(talloc_tos(), fsp->file_id);
 	if (lck == NULL) {
@@ -263,8 +266,6 @@ bool remove_oplock(files_struct *fsp)
 	release_file_oplock(fsp);
 
 	TALLOC_FREE(lck);
-	/* without handle caching, a disconnect closes the handle */
-	truenas_hastate_update(fsp);
 	return ret;
 }
 
@@ -278,6 +279,9 @@ bool downgrade_oplock(files_struct *fsp)
 
 	DEBUG(10, ("downgrade_oplock called for %s\n",
 		   fsp_str_dbg(fsp)));
+
+	/* TrueNAS: this waits for the standby, so it comes before the lock. */
+	truenas_hastate_oplock_break_done(fsp);
 
 	lck = get_existing_share_mode_lock(talloc_tos(), fsp->file_id);
 	if (lck == NULL) {
@@ -297,8 +301,6 @@ bool downgrade_oplock(files_struct *fsp)
 	downgrade_file_oplock(fsp);
 
 	TALLOC_FREE(lck);
-	/* without handle caching, a disconnect closes the handle */
-	truenas_hastate_update(fsp);
 	return ret;
 }
 
@@ -327,6 +329,15 @@ static void lease_timeout_handler(struct tevent_context *ctx,
 	 * key
 	 */
 	SMB_ASSERT(fsp->lease == lease);
+
+	/* TrueNAS: downgrade_lease() takes all caching after a timeout. */
+	if (lease->lease.lease_flags & SMB2_LEASE_FLAG_BREAK_IN_PROGRESS) {
+		truenas_hastate_lease_break_done(lease->sconn,
+						 1,
+						 &fsp->file_id,
+						 &lease->lease.lease_key,
+						 SMB2_LEASE_NONE);
+	}
 
 	lck = get_existing_share_mode_lock(
 			talloc_tos(), fsp->file_id);
@@ -444,6 +455,74 @@ bool fsp_lease_update(struct files_struct *fsp)
 		truenas_hastate_lease(fsp, old.lease_state);
 	}
 	return true;
+}
+
+/*
+ * TrueNAS: returns true if a break takes the read caching of the lease of fsp,
+ * so that the client can have old data in its cache. A lease that still has
+ * write caching does not count, because no other client has changed the data
+ * yet. It also returns true if the lease is not found.
+ */
+bool fsp_lease_loses_read(struct files_struct *fsp)
+{
+	const struct smb2_lease *lease = NULL;
+	uint32_t to_required = SMB2_LEASE_NONE;
+	bool breaking = true;
+
+	if (fsp->oplock_type != LEASE_OPLOCK) {
+		return false;
+	}
+	lease = &fsp->lease->lease;
+	if (!(lease->lease_flags & SMB2_LEASE_FLAG_BREAK_IN_PROGRESS) ||
+	    (lease->lease_state & SMB2_LEASE_WRITE)) {
+		return false;
+	}
+	(void)leases_db_get(fsp_client_guid(fsp),
+			    &lease->lease_key,
+			    &fsp->file_id,
+			    NULL, /* current_state */
+			    &breaking,
+			    NULL, /* breaking_to_requested */
+			    &to_required,
+			    NULL, /* lease_version */
+			    NULL); /* epoch */
+	return breaking && !(to_required & SMB2_LEASE_READ);
+}
+
+/* Returns true if rec breaks the read caching of the file of fsp. */
+static bool fsp_read_break_filter(struct messaging_rec *rec, void *private_data)
+{
+	struct files_struct *fsp = private_data;
+	struct oplock_break_message msg;
+	enum ndr_err_code ndr_err;
+
+	if (rec->msg_type != MSG_SMB_BREAK_REQUEST) {
+		return false;
+	}
+	ndr_err = ndr_pull_struct_blob_all_noalloc(
+		&rec->buf,
+		&msg,
+		(ndr_pull_flags_fn_t)ndr_pull_oplock_break_message);
+	return NDR_ERR_CODE_IS_SUCCESS(ndr_err) &&
+	       file_id_equal(&msg.id, &fsp->file_id) &&
+	       !(msg.break_to & SMB2_LEASE_READ);
+}
+
+/*
+ * TrueNAS: returns true if a message that breaks the read caching of fsp waits
+ * for this process. fsp_lease_loses_read() finds a break only after the
+ * process handled its message. The caller must hold the share mode lock,
+ * because another process sends the break under this lock before it changes
+ * the file.
+ */
+bool fsp_read_break_waits(struct files_struct *fsp)
+{
+	uint32_t caching = SMB2_LEASE_READ | SMB2_LEASE_WRITE;
+
+	return ((fsp_lease_type(fsp) & caching) == SMB2_LEASE_READ) &&
+	       messaging_find_waiting(fsp->conn->sconn->msg_ctx,
+				      fsp_read_break_filter,
+				      fsp);
 }
 
 struct downgrade_lease_additional_state {
@@ -1168,6 +1247,8 @@ struct break_to_none_state {
 	struct GUID client_guid;
 	size_t num_read_leases;
 	uint32_t total_lease_types;
+	/* TrueNAS: this handle changes the file. */
+	struct files_struct *fsp;
 };
 
 static bool do_break_lease_to_none(struct share_mode_entry *e,
@@ -1175,6 +1256,8 @@ static bool do_break_lease_to_none(struct share_mode_entry *e,
 {
 	struct break_to_none_state *state = private_data;
 	uint32_t current_state = 0;
+	bool breaking = false;
+	uint16_t epoch = 0;
 	bool our_own;
 	NTSTATUS status;
 
@@ -1186,11 +1269,11 @@ static bool do_break_lease_to_none(struct share_mode_entry *e,
 			       &e->lease_key,
 			       &state->id,
 			       &current_state,
-			       NULL, /* breaking */
+			       &breaking,
 			       NULL, /* breaking_to_requested */
 			       NULL, /* breaking_to_required */
 			       NULL, /* lease_version */
-			       NULL); /* epoch */
+			       &epoch);
 	if (!NT_STATUS_IS_OK(status)) {
 		DBG_WARNING("leases_db_get failed: %s\n",
 			    nt_errstr(status));
@@ -1219,6 +1302,17 @@ static bool do_break_lease_to_none(struct share_mode_entry *e,
 		  e->lease_key.data[1]);
 
 	send_break_to_none(state->sconn->msg_ctx, &state->id, e);
+
+	/*
+	 * TrueNAS: the standby gets the break before the change.
+	 * process_oplock_break_message() already raised the epoch of a break
+	 * in progress.
+	 */
+	truenas_hastate_read_break(state->fsp,
+				   &e->client_guid,
+				   &e->lease_key,
+				   current_state,
+				   breaking ? epoch : epoch + 1);
 
 	return false;
 }
@@ -1414,7 +1508,7 @@ static void contend_level2_oplocks_begin_default(files_struct *fsp,
 					      enum level2_contention_type type)
 {
 	struct break_to_none_state state = {
-		.sconn = fsp->conn->sconn, .id = fsp->file_id,
+		.sconn = fsp->conn->sconn, .id = fsp->file_id, .fsp = fsp,
 	};
 	struct share_mode_lock *lck = NULL;
 	uint32_t fsp_lease = fsp_lease_type(fsp);
@@ -1486,6 +1580,12 @@ static void contend_level2_oplocks_begin_default(files_struct *fsp,
 	}
 
 	TALLOC_FREE(lck);
+	/*
+	 * TrueNAS: smbd waits for the standby before the change. A byte range
+	 * lock still holds the share mode lock here, so it waits after
+	 * share_mode_do_locked_brl().
+	 */
+	truenas_hastate_settle();
 }
 
 void smbd_contend_level2_oplocks_begin(files_struct *fsp,

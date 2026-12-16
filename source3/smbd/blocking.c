@@ -26,6 +26,7 @@
 #include "lib/dbwrap/dbwrap_watch.h"
 #include "librpc/gen_ndr/ndr_open_files.h"
 #include "libcli/security/security.h"
+#include "truenas_hastate/truenas_hastate.h"
 
 #undef DBGC_CLASS
 #define DBGC_CLASS DBGC_LOCKING
@@ -608,6 +609,8 @@ static void smbd_smb1_do_locks_try(struct tevent_req *req)
 	status = share_mode_do_locked_brl(state->fsp,
 					  smbd_smb1_do_locks_try_fn,
 					  req);
+	/* TrueNAS: smbd waits for the standby without the share mode lock. */
+	truenas_hastate_settle();
 	if (!NT_STATUS_IS_OK(status)) {
 		smbd_smb1_brl_finish_by_req(req, status);
 		return;

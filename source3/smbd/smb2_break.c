@@ -400,6 +400,13 @@ static struct tevent_req *smbd_smb2_lease_break_send(
 		return tevent_req_post(req, ev);
 	}
 
+	/* TrueNAS: the standby deletes its records before the break ends. */
+	truenas_hastate_lease_break_done(smb2_req->xconn->client->sconn,
+					 lls.num_file_ids,
+					 lls.ids,
+					 &in_lease_key,
+					 in_lease_state);
+
 	status = downgrade_lease(smb2_req->xconn->client,
 				lls.num_file_ids,
 				lls.ids,

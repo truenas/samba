@@ -44,7 +44,9 @@ bool tn_locks_survive(uint32_t lease_type,
 
 /*
  * True if a client can reconnect fsp after a disconnect.
- * vfs_default_durable_disconnect() uses the same rules.
+ * vfs_default_durable_disconnect() uses the same rules and also closes a
+ * handle whose lease loses its read caching. tn_record_from_fsp() flags the
+ * record of such a handle, so a failover drops it.
  */
 bool tn_fsp_survives(struct files_struct *fsp)
 {
@@ -207,6 +209,13 @@ static NTSTATUS tn_record_from_fsp(TALLOC_CTX *mem_ctx,
 		r->lease_state = fsp->lease->lease.lease_state;
 		r->lease_version = fsp->lease->lease.lease_version;
 		r->lease_epoch = fsp->lease->lease.lease_epoch;
+		if (fsp_lease_loses_read(fsp)) {
+			/*
+			 * The process that has the break marker can be gone,
+			 * and then a new daemon does not get the marker.
+			 */
+			r->flags |= TRUENAS_DURABLE_LEASE_BREAK;
+		}
 	}
 
 	br_lck = brl_get_locks_readonly(fsp);
@@ -231,15 +240,30 @@ void tn_baseline(struct files_struct *fsp)
 	fsp->hastate_change_cookie = fsp->fsp_name->st.st_ex_change_cookie;
 }
 
+/*
+ * Returns true if smbd sends the record of fsp as dirty. During a wait, the
+ * record of a flushed handle stays dirty if the standby has a dirty record of
+ * it. Otherwise each wait would send the clean records of the other flushed
+ * handles, and the next change of each of them would wait too. The tick, a
+ * disconnect and the exit send the clean record.
+ */
+static bool tn_put_dirty(struct files_struct *fsp)
+{
+	if (tn_is(fsp, TRUENAS_FSP_HA_DIRTY)) {
+		return true;
+	}
+	return tn_c.keep_dirty && tn_is(fsp, TRUENAS_FSP_HA_STANDBY_DIRTY);
+}
+
 static uint32_t tn_fsp_flags(struct files_struct *fsp)
 {
 	uint32_t flags = 0;
 
-	if (tn_is(fsp, TRUENAS_FSP_HA_DIRTY)) {
+	if (tn_put_dirty(fsp)) {
 		flags |= TRUENAS_DURABLE_DIRTY;
 	}
-	if (tn_is(fsp, TRUENAS_FSP_HA_LOCKS_UNSTABLE)) {
-		flags |= TRUENAS_DURABLE_LOCKS_UNSTABLE;
+	if (tn_is(fsp, TRUENAS_FSP_HA_SYNC_ALWAYS)) {
+		flags |= TRUENAS_DURABLE_SYNC_ALWAYS;
 	}
 	return flags;
 }
@@ -285,15 +309,25 @@ int tn_put_record(struct smbhad_batch *b,
 			    fsp_str_dbg(fsp),
 			    smbhad_last_error());
 	}
+	tn_set(fsp,
+	       TRUENAS_FSP_HA_PUT_DIRTY,
+	       (ret == TN_PUT_OK) && (flags & TRUENAS_DURABLE_DIRTY));
+	if (!tn_is(fsp, TRUENAS_FSP_HA_PUT_DIRTY)) {
+		/*
+		 * After a clean record or a delete, smbd no longer knows that
+		 * the standby has a dirty record of fsp.
+		 */
+		tn_set(fsp, TRUENAS_FSP_HA_STANDBY_DIRTY, false);
+	}
 	TALLOC_FREE(frame);
 	return ret;
 }
 
-/* Add the put of marker m to b. The marker has no owner. */
+/* Add the put of marker m to b. A delete marker has no owner. */
 int tn_put_marker(struct smbhad_batch *b, const struct tn_marker *m)
 {
 	struct truenas_durable_record r = {
-		.flags = TRUENAS_DURABLE_DELETE_PENDING,
+		.flags = m->flags,
 		.servicepath = m->servicepath,
 		.base_name = m->base_name,
 		.fsid = m->fsid,
@@ -301,11 +335,18 @@ int tn_put_marker(struct smbhad_batch *b, const struct tn_marker *m)
 		.extid = m->file_id.extid,
 		.name_hash = m->name_hash,
 		.persistent_id = m->id,
+		.client_guid = m->client_guid,
+		.lease_key = m->lease_key,
+		.lease_epoch = m->lease_epoch,
 	};
+	uint32_t owner = 0;
 	int ret;
 
+	if (m->flags == TRUENAS_DURABLE_LEASE_BREAK) {
+		owner = TN_BREAK_MARKER_OWNER | (uint32_t)tn_c.self.pid;
+	}
 	unix_to_nt_time(&r.updated, time(NULL));
-	ret = smbhad_batch_put(b, m->share, 0, 0, &r);
+	ret = smbhad_batch_put(b, m->share, owner, 0, &r);
 	if (ret != TN_PUT_OK) {
 		DBG_WARNING("no marker for %s: %s\n",
 			    m->base_name,
