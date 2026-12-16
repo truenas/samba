@@ -387,13 +387,6 @@ static int create_zfs_connectpath(vfs_handle_struct *handle,
 	bool do_chown;
 	int rv;
 
-	if (access(handle->conn->connectpath, F_OK) == 0) {
-		DBG_INFO("Connectpath for %s already exists. "
-			 "skipping dataset creation\n",
-			 handle->conn->connectpath);
-		return 0;
-	}
-
 	/*
 	 * A missing connectpath means a user without a dataset only if the
 	 * dataset of the share is mounted. Without its name that cannot be
@@ -401,12 +394,27 @@ static int create_zfs_connectpath(vfs_handle_struct *handle,
 	 * would be created in whatever is mounted above the path.
 	 */
 	if (config->share_dataset == NULL) {
+		if (access(handle->conn->connectpath, F_OK) == 0) {
+			return 0;
+		}
 		DBG_ERR("%s: zfs_core:share_dataset is not set, so the "
 			"dataset of the share is not known. Not creating a "
 			"dataset.\n",
 			handle->conn->connectpath);
 		errno = ENOENT;
 		return -1;
+	}
+
+	/*
+	 * An empty directory is replaced by the dataset. rmdir() does not
+	 * follow a symlink. It fails for a directory with files and for a
+	 * mountpoint.
+	 */
+	if ((rmdir(handle->conn->connectpath) != 0) && (errno != ENOENT)) {
+		DBG_INFO("Connectpath for %s already exists. "
+			 "skipping dataset creation\n",
+			 handle->conn->connectpath);
+		return 0;
 	}
 
 	DBG_ERR("preparing to create: %s\n", handle->conn->connectpath);
@@ -786,12 +794,10 @@ static bool zfs_core_ds_in_share(vfs_handle_struct *handle,
 
 /*
  * The connectpath of a share with zfs_auto_create is the mountpoint of the
- * dataset of the user. If that dataset is not mounted, the connectpath is
- * the empty directory it is mounted on, in the dataset above. It passes
- * zfs_core_ds_in_share(), and the client would see an empty share.
- *
- * The mount table does not tell that directory from one that never had a
- * dataset, so a connectpath that is not the root of a mount is refused.
+ * dataset of the user. A directory there that is not a mountpoint is served
+ * read-only so that the user can copy its files but cannot add files that a
+ * dataset mounted there later would hide. A symlink to such a directory is
+ * refused.
  *
  * Returns false with errno set if the connection has to be refused.
  */
@@ -800,6 +806,7 @@ static bool zfs_core_user_ds_mounted(vfs_handle_struct *handle,
 {
 	const char *connectpath = handle->conn->connectpath;
 	bool is_root = false;
+	struct stat st;
 	int ret;
 
 	if (!config->zfs_auto_create) {
@@ -812,15 +819,29 @@ static bool zfs_core_user_ds_mounted(vfs_handle_struct *handle,
 			connectpath, strerror(errno));
 		return false;
 	}
-	if (!is_root) {
-		DBG_ERR("%s: the path is not the mountpoint of a dataset: "
-			"its dataset is not mounted, or it is a directory "
-			"without a dataset. Refusing the connection.\n",
+	if (is_root) {
+		return true;
+	}
+
+	ret = lstat(connectpath, &st);
+	if (ret != 0) {
+		DBG_ERR("%s: failed to look up the path: %s\n",
+			connectpath, strerror(errno));
+		return false;
+	}
+	if (S_ISLNK(st.st_mode)) {
+		DBG_ERR("%s: the path is a symlink to a directory, not to "
+			"the mountpoint of a dataset. Refusing the "
+			"connection.\n",
 			connectpath);
 		errno = ENODEV;
 		return false;
 	}
 
+	DBG_WARNING("%s: the path is a directory, not the mountpoint of a "
+		    "dataset. The share is read-only.\n",
+		    connectpath);
+	handle->conn->internal_tcon_flags |= TCON_FLAG_READ_ONLY;
 	return true;
 }
 

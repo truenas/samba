@@ -759,6 +759,8 @@ typedef struct files_struct {
 #define TCON_FLAG_FIND_ASYNC_DELAY	0x80
 /* SDs are a function of the raw NFSv4 ACL, owner, group and mode */
 #define TCON_FLAG_MDCACHE_SD		0x100
+/* a VFS module made the share read-only for this connection */
+#define TCON_FLAG_READ_ONLY		0x200
 
 struct vuid_cache_entry {
 	struct auth_session_info *session_info;

@@ -967,6 +967,14 @@ smb_zfs_create_dataset(TALLOC_CTX *mem_ctx,
 		goto fail;
 	}
 
+	if (zfs_dataset_exists(lz, target_ds, ZFS_TYPE_FILESYSTEM)) {
+		DBG_ERR("%s: the dataset [%s] exists but is not mounted "
+			"there. Not creating a dataset.\n",
+			path, target_ds);
+		errno = ENODEV;
+		goto fail;
+	}
+
 	if (create_ancestors) {
 		/* a no-op when every ancestor dataset already exists */
 		rv = zfs_create_ancestors(lz, target_ds);

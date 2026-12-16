@@ -1024,7 +1024,9 @@ static bool test_libzfs_create_dataset(struct torture_context *tctx)
 	char path[PATH_MAX];
 	char subdir[PATH_MAX];
 	char name[ZFSDS_NAMELEN];
+	char cmd[ZFSDS_NAMELEN + 64];
 	size_t nentries = 0;
+	int saved_errno;
 	int ret;
 
 	if ((ds == NULL) || (mp == NULL)) {
@@ -1042,6 +1044,10 @@ static bool test_libzfs_create_dataset(struct torture_context *tctx)
 	tn_zfs_destroy(name);
 	snprintf(name, sizeof(name), "%s/tn_ac_dir/tn_ac_user", ds);
 	tn_zfs_destroy(name);
+	snprintf(name, sizeof(name), "%s/tn_ac_unmounted", ds);
+	tn_zfs_destroy(name);
+	snprintf(path, sizeof(path), "%s/tn_ac_unmounted", mp);
+	rmdir(path);
 
 	/* the share root is the dataset mountpoint */
 	snprintf(path, sizeof(path), "%s/tn_ac_user", mp);
@@ -1146,6 +1152,27 @@ static bool test_libzfs_create_dataset(struct torture_context *tctx)
 				     false);
 	torture_assert_int_equal(tctx, ret, -1, "refuses existing path");
 	torture_assert_int_equal(tctx, errno, EEXIST, "EEXIST");
+
+	/*
+	 * A dataset of that name exists but is not mounted. zfs_core removes
+	 * the empty directory it leaves behind before it asks for a dataset.
+	 */
+	snprintf(path, sizeof(path), "%s/tn_ac_unmounted", mp);
+	snprintf(name, sizeof(name), "%s/tn_ac_unmounted", ds);
+	ret = smb_zfs_create_dataset(tctx, path, ds, NULL, &created, &nentries,
+				     false);
+	torture_assert_int_equal(tctx, ret, 0, "create");
+	snprintf(cmd, sizeof(cmd), "zfs unmount '%s'", name);
+	ret = system(cmd);
+	torture_assert_int_equal(tctx, ret, 0, "zfs unmount");
+	rmdir(path);
+	ret = smb_zfs_create_dataset(tctx, path, ds, NULL, &created, &nentries,
+				     false);
+	saved_errno = errno;
+	tn_zfs_destroy(name);
+	torture_assert_int_equal(tctx, ret, -1,
+				 "refuses a dataset that is not mounted");
+	torture_assert_int_equal(tctx, saved_errno, ENODEV, "ENODEV");
 
 	return true;
 }
