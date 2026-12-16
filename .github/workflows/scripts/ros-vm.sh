@@ -42,9 +42,9 @@
 #      the main thread runs a TREE_CONNECT. A reactor that ran one freed
 #      the fd event of the ring when the connect failed (NAS-145440). The
 #      path of [gone] does not exist, so smbd refuses it after the connect
-#      of the VFS modules. In [tnplain] the directory of the user is not a
-#      dataset, so zfs_core refuses it in its connect. [tnplain] runs only
-#      with zfs_core in ROS_TN_VFS.
+#      of the VFS modules. In [tnplain] the path of the user is a symlink,
+#      which zfs_core refuses in its connect. [tnplain] runs only with
+#      zfs_core in ROS_TN_VFS.
 #   P8 With "truenas:ros test defer dispatch", inline runs also take the
 #      messages that only the main thread runs: SESSION_SETUP, LOGOFF,
 #      TREE_CONNECT and TREE_DISCONNECT. smbd must pass each one to the
@@ -310,10 +310,10 @@ fi
 mkdir -p "$TN_DIR"
 # P5 and P6 create files at the root of [tn].
 chown "$USER_NAME" "$TN_DIR"
-# P7: [gone] has no directory. [tnplain] has a plain directory for the
-# user, as a home directory that middleware creates.
+# P7: [gone] has no directory. In [tnplain] the path of the user is a symlink.
 rm -rf "$WORK/gone"
-mkdir -p "$TN_DIR/plain/$USER_NAME"
+mkdir -p "$TN_DIR/plain/target"
+ln -sfn "$TN_DIR/plain/target" "$TN_DIR/plain/$USER_NAME"
 TN_DATASET=$(findmnt -n -o SOURCE --target "$TN_DIR" 2> /dev/null || true)
 
 cat > "$CONF" <<CONF

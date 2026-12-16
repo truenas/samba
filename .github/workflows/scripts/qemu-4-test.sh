@@ -292,6 +292,33 @@ cat > /etc/smb4.conf <<CONF
     vfs objects = zfs_core
     zfs_core:zfs_auto_create = yes
 
+[zguardfixed]
+    # The same share with a path without a macro.
+    path = /tank/guardmnt/guard/tm/fixed
+    read only = no
+    vfs objects = zfs_core
+    zfs_core:zfs_auto_create = yes
+    zfs_core:share_dataset = guard/tm
+
+[zguardanon]
+    # The same share for guests.
+    path = /tank/guardmnt/guard/tm/%U
+    guest ok = yes
+    read only = no
+    vfs objects = zfs_core
+    zfs_core:zfs_auto_create = yes
+    zfs_core:share_dataset = guard/tm
+
+[zguardguestonly]
+    # The same share for guests only.
+    path = /tank/guardmnt/guard/tm/%U
+    guest ok = yes
+    guest only = yes
+    read only = no
+    vfs objects = zfs_core
+    zfs_core:zfs_auto_create = yes
+    zfs_core:share_dataset = guard/tm
+
 [zguardplain]
     # A share without auto-creation whose dataset is named.
     path = /tank/guardmnt/guard/plain
@@ -847,20 +874,86 @@ fi
 zunmount guard/plain
 tcon_refused zguardplain "dataset of the share not mounted"
 zmount guard/tm guard/plain
-# zfs destroy left the mountpoint of guard/tm/smbtest behind: it is a
-# directory of guard/tm, which was not mounted then. The mount table does not
-# tell such a directory from the mountpoint of a dataset that is not mounted,
-# so a share with auto-creation does not serve it.
+# The empty directory that zfs destroy left behind is replaced by the dataset.
 mkdir -p "$GUARD/tm/smbtest"
-tcon_refused zguard "directory without a dataset"
-rmdir "$GUARD/tm/smbtest"
-tcon_ok zguard "dataset of the share mounted again, new user"
+tcon_ok zguard "dataset of the share mounted again, empty directory"
 ds_exists guard/tm/smbtest || { echo "ERROR: zfs_core did not create guard/tm/smbtest"; zfs list -r guard; exit 1; }
 tcon_ok zguardplain "dataset of the share mounted again"
+
+echo "--- a directory with files where the dataset of the user goes ---"
+# The user owns the directory so that only the read-only share can refuse the
+# write.
+zunmount guard/tm/smbtest
+zfs destroy guard/tm/smbtest
+mkdir -p "$GUARD/tm/smbtest"
+echo data > "$GUARD/tm/smbtest/file"
+chown -R smbtest "$GUARD/tm/smbtest"
+tcon_ok zguard "directory with files"
+smbclient //127.0.0.1/zguard -U 'smbtest%testpass123' -c 'mkdir new' >/tmp/tcon.out 2>&1
+if ! grep -q -e NT_STATUS_ACCESS_DENIED -e NT_STATUS_MEDIA_WRITE_PROTECTED /tmp/tcon.out \
+    || [ -e "$GUARD/tm/smbtest/new" ]; then
+  echo "ERROR: [zguard] is writable: directory with files"; cat /tmp/tcon.out; exit 1
+fi
+echo "  [zguard] read-only: directory with files"
+if ds_exists guard/tm/smbtest; then
+  echo "ERROR: guard/tm/smbtest was created over a directory with files"; zfs list -r guard; exit 1
+fi
+rm -rf "$GUARD/tm/smbtest"
+tcon_ok zguard "the directory with files is gone"
+ds_exists guard/tm/smbtest || { echo "ERROR: zfs_core did not create guard/tm/smbtest"; zfs list -r guard; exit 1; }
+
+echo "--- a symlink where the dataset of the user goes ---"
+# Nothing is created or mounted through a symlink.
+zunmount guard/tm/smbtest
+zfs destroy guard/tm/smbtest
+rmdir "$GUARD/tm/smbtest" 2>/dev/null || true
+mkdir -p "$GUARD/tm/target"
+ln -s "$GUARD/tm/target" "$GUARD/tm/smbtest"
+tcon_refused zguard "symlink to an empty directory"
+echo data > "$GUARD/tm/target/file"
+tcon_refused zguard "symlink to a directory with files"
+zfs create guard/tm/other
+chmod 0777 "$GUARD/tm/other"
+ln -sfn "$GUARD/tm/other" "$GUARD/tm/smbtest"
+tcon_refused zguard "symlink to a mounted dataset"
+zfs destroy guard/tm/other
+if ds_exists guard/tm/smbtest; then
+  echo "ERROR: guard/tm/smbtest was created through a symlink"; zfs list -r guard; exit 1
+fi
+rm -rf "$GUARD/tm/target" "$GUARD/tm/smbtest"
+tcon_ok zguard "the symlink is gone"
+ds_exists guard/tm/smbtest || { echo "ERROR: zfs_core did not create guard/tm/smbtest"; zfs list -r guard; exit 1; }
+
+echo "--- an empty directory on a path without a macro ---"
+# zfs_core removes only a path that a macro made.
+mkdir "$GUARD/tm/fixed"
+tcon_refused zguardfixed "empty directory on a path without a macro"
+[ -d "$GUARD/tm/fixed" ] || { echo "ERROR: zfs_core removed $GUARD/tm/fixed"; exit 1; }
+rmdir "$GUARD/tm/fixed"
+
+echo "--- guest and anonymous users ---"
+# smbd refuses them on a share with auto-creation, even with "guest ok" or
+# "guest only". With "map to guest", -N alone logs on as the guest account.
+# -U% logs on anonymously.
+for c in "zguardanon|-N" "zguardanon|-U% -N" "zguardguestonly|-U smbtest%testpass123"; do
+  share=${c%%|*}; auth=${c#*|}
+  if smbclient "//127.0.0.1/$share" $auth -c ls >/tmp/tcon.out 2>&1 \
+      || ! grep -q NT_STATUS_ACCESS_DENIED /tmp/tcon.out; then
+    echo "ERROR: [$share] did not deny access: smbclient $auth"; cat /tmp/tcon.out; exit 1
+  fi
+  echo "  [$share] access denied: smbclient $auth"
+done
+if zfs list -H -o name -r guard/tm | grep -qv -e '^guard/tm$' -e '^guard/tm/smbtest$'; then
+  echo "ERROR: a dataset was created for a guest or anonymous user"; zfs list -r guard; exit 1
+fi
 
 echo "--- the dataset of the user is not mounted ---"
 zunmount guard/tm/smbtest
 [ -d "$GUARD/tm/smbtest" ] || { echo "ERROR: the mountpoint of guard/tm/smbtest is gone"; exit 1; }
+# Middleware makes the mountpoint of a locked dataset immutable.
+chattr +i "$GUARD/tm/smbtest"
+tcon_refused zguard "dataset of the user locked"
+chattr -i "$GUARD/tm/smbtest"
 tcon_refused zguard "dataset of the user not mounted"
 zmount guard/tm/smbtest
 tcon_ok zguard "dataset of the user mounted again"
