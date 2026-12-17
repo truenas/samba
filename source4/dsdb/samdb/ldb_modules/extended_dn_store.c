@@ -299,6 +299,11 @@ static int extended_final_callback(struct ldb_request *req, struct ldb_reply *ar
 	struct extended_dn_context *ac;
 	ac = talloc_get_type(req->context, struct extended_dn_context);
 
+	if (ares == NULL) {
+		return ldb_module_done(ac->req, NULL, NULL,
+				       LDB_ERR_OPERATIONS_ERROR);
+	}
+
 	if (ares->error != LDB_SUCCESS) {
 		ret = ldb_module_done(ac->req, ares->controls,
 				      ares->response, ares->error);
@@ -775,8 +780,10 @@ static int extended_dn_modify(struct ldb_module *module, struct ldb_request *req
 		if (!ac->new_req) {
 			struct ldb_message *msg = ldb_msg_copy(ac, req->op.mod.message);
 			if (!msg) {
+				struct ldb_context *ldb = ac->ldb;
+
 				talloc_free(ac);
-				return ldb_oom(ac->ldb);
+				return ldb_oom(ldb);
 			}
 		   
 			ret = ldb_build_mod_req(&ac->new_req, ac->ldb, ac, msg, req->controls, ac, extended_final_callback, req);
