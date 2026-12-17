@@ -515,6 +515,14 @@ static int resolve_oids_search(struct ldb_module *module, struct ldb_request *re
 		return ldb_oom(ldb);
 	}
 
+	/*
+	 * As the above is only a shallow copy, take a
+	 * reference to ensure the values are kept around
+	 */
+	if (talloc_reference(tree, req->op.search.tree) == NULL) {
+		return ldb_oom(ldb);
+	}
+
 	schema = talloc_reference(tree, schema);
 	if (!schema) {
 		return ldb_oom(ldb);
@@ -571,7 +579,7 @@ static int resolve_oids_add(struct ldb_module *module, struct ldb_request *req)
 	struct ldb_context *ldb;
 	struct dsdb_schema *schema;
 	int ret;
-	struct ldb_message *msg;
+	struct ldb_message *msg, *msg_normalized;
 	struct ldb_request *down_req;
 	struct resolve_oids_context *ac;
 
@@ -602,12 +610,13 @@ static int resolve_oids_add(struct ldb_module *module, struct ldb_request *req)
 	ac->module = module;
 	ac->req = req;
 
-	msg = ldb_msg_copy_shallow(ac, ac->req->op.add.message);
+	/*
+	 * ldb_msg_copy_shallow would not make a sufficient copy, the
+	 * modification made is to the values, which are not copied by
+	 * this routine
+	 */
+	msg = ldb_msg_copy(ac, ac->req->op.add.message);
 	if (!msg) {
-		return ldb_oom(ldb);
-	}
-
-	if (!talloc_reference(msg, schema)) {
 		return ldb_oom(ldb);
 	}
 
@@ -616,8 +625,15 @@ static int resolve_oids_add(struct ldb_module *module, struct ldb_request *req)
 		return ret;
 	}
 
+	/* This makes another full copy */
+	ret = ldb_msg_normalize(ldb, ac, msg, &msg_normalized);
+	if (ret != LDB_SUCCESS) {
+		return ret;
+	}
+	talloc_unlink(ac, msg);
+
 	ret = ldb_build_add_req(&down_req, ldb, ac,
-				msg,
+				msg_normalized,
 				req->controls,
 				ac, resolve_oids_callback,
 				req);

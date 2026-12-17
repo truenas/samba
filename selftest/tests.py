@@ -596,12 +596,16 @@ if with_elasticsearch_backend:
                   [configuration])
 plantestsuite("samba.unittests.credentials", "none",
               [os.path.join(bindir(), "default/auth/credentials/test_creds")])
+plantestsuite("samba.unittests.gensec_ncalrpc", "none",
+              [os.path.join(bindir(), "default/auth/gensec/test_gensec_ncalrpc")])
 plantestsuite("samba.unittests.tsocket_bsd_addr", "none",
               [os.path.join(bindir(), "default/lib/tsocket/test_tsocket_bsd_addr")])
 if ("HAVE_TCP_USER_TIMEOUT" in config_hash):
     plantestsuite("samba.unittests.tsocket_tstream", "none",
                   [os.path.join(bindir(), "default/lib/tsocket/test_tstream")],
                   environ={'SOCKET_WRAPPER_DIR': ''})
+plantestsuite("samba.unittests.tstream_pdu_size", "none",
+              [os.path.join(bindir(), "test_tstream_pdu_size")])
 plantestsuite("samba.unittests.adouble", "none",
               [os.path.join(bindir(), "test_adouble")])
 plantestsuite("samba.unittests.gnutls_aead_aes_256_cbc_hmac_sha512", "none",

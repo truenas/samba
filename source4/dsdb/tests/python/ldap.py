@@ -3322,6 +3322,287 @@ nTSecurityDescriptor:: """ + desc_base64
         self.assertEqual(len(res), 1)
         self.assertTrue(len(res[0]) > 3)
 
+    def test_lockoutTime_replace_and_delete(self):
+        """Test a single replace of lockoutTime followed by a delete
+
+        samldb has to see that lockoutTime gets deleted, not only the
+        value of the replace.
+        """
+        user_name = "testlockouttimereplacedeleteuser"
+        user_dn = "CN=%s,%s" % (user_name, self.base_dn)
+        delete_force(self.ldb, user_dn)
+
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "user",
+                      "sAMAccountName": user_name})
+
+        m = Message()
+        m.dn = Dn(self.ldb, user_dn)
+        m["lockoutTime"] = MessageElement("0", FLAG_MOD_REPLACE,
+                                          "lockoutTime")
+        self.ldb.modify(m)
+
+        for values in ([], ["0"]):
+            m = Message()
+            m.dn = Dn(self.ldb, user_dn)
+            m.add(MessageElement("0", FLAG_MOD_REPLACE,
+                                 "lockoutTime"))
+            m.add(MessageElement(values, FLAG_MOD_DELETE,
+                                 "lockoutTime"))
+            try:
+                self.ldb.modify(m)
+                self.fail()
+            except LdbError as e:
+                (num, _) = e.args
+                self.assertEqual(num, ERR_UNWILLING_TO_PERFORM)
+
+            res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                                  attrs=["lockoutTime"])
+            self.assertEqual(len(res), 1)
+            self.assertEqual(str(res[0]["lockoutTime"][0]), "0")
+
+        delete_force(self.ldb, user_dn)
+
+    def test_multiple_primaryGroupID_replacements(self):
+        user_name = "testmultipleprimarygroupidreplacementsuser"
+        user_dn = "CN=%s,%s" % (user_name, self.base_dn)
+        delete_force(self.ldb, user_dn)
+
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "msDS-GroupManagedServiceAccount",
+                      "msDS-ManagedPasswordInterval": "30"})
+
+        # Test multiple replacements where the first should be accepted and
+        # the second should be rejected
+        m = Message()
+        m.dn = Dn(ldb, user_dn)
+        m.add(MessageElement("515", FLAG_MOD_REPLACE,
+                             "primaryGroupID"))
+        m.add(MessageElement("512", FLAG_MOD_REPLACE,
+                             "primaryGroupID"))
+
+        try:
+            ldb.modify(m)
+            self.fail()
+        except LdbError as e:
+            (num, _) = e.args
+            self.assertEqual(num, ERR_UNWILLING_TO_PERFORM)
+
+        delete_force(self.ldb, user_dn)
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "msDS-GroupManagedServiceAccount",
+                      "msDS-ManagedPasswordInterval": "30"})
+
+        # Test multiple replacements where the first should be rejected and
+        # the second should be accepted
+        m = Message()
+        m.dn = Dn(ldb, user_dn)
+        m.add(MessageElement("512", FLAG_MOD_REPLACE,
+                             "primaryGroupID"))
+        m.add(MessageElement("515", FLAG_MOD_REPLACE,
+                             "primaryGroupID"))
+
+        ldb.modify(m)
+
+        res = self.ldb.search(user_dn, scope=SCOPE_BASE, attrs=["primaryGroupID"])
+        self.assertEqual(res[0]["primaryGroupID"][0], b"515")
+
+        delete_force(self.ldb, user_dn)
+
+    def test_primaryGroupID_replace_delete_add(self):
+        """Test that a value removed again by a delete is not checked
+        instead of the value added afterwards"""
+        user_name = "testprimarygroupidreplacedeleteadduser"
+        user_dn = "CN=%s,%s" % (user_name, self.base_dn)
+        delete_force(self.ldb, user_dn)
+
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "msDS-GroupManagedServiceAccount",
+                      "msDS-ManagedPasswordInterval": "30"})
+
+        # The replace and the delete cancel each other out, the stored
+        # value is 512 (Domain Admins), so it has to be checked and
+        # rejected.
+        m = Message()
+        m.dn = Dn(ldb, user_dn)
+        m.add(MessageElement("515", FLAG_MOD_REPLACE,
+                             "primaryGroupID"))
+        m.add(MessageElement("515", FLAG_MOD_DELETE,
+                             "primaryGroupID"))
+        m.add(MessageElement("512", FLAG_MOD_ADD,
+                             "primaryGroupID"))
+
+        try:
+            ldb.modify(m)
+            self.fail()
+        except LdbError as e:
+            (num, _) = e.args
+            self.assertEqual(num, ERR_UNWILLING_TO_PERFORM)
+
+        res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                              attrs=["primaryGroupID"])
+        self.assertEqual(res[0]["primaryGroupID"][0], b"515")
+
+        delete_force(self.ldb, user_dn)
+
+
+    def test_extended_dn_duplicate_sid(self):
+        """Test DN values given as <SID=...> matching more than one object
+
+        S-1-5-17 exists twice in a normal provision. The lookup of such
+        a value must not be ended while the search for it is still
+        running.
+        """
+        user_name = "testextendeddnduplicatesiduser"
+        user_dn = "CN=%s,%s" % (user_name, self.base_dn)
+        delete_force(self.ldb, user_dn)
+
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "user",
+                      "sAMAccountName": user_name})
+
+        # One in the domain and one in the configuration partition
+        matches = 0
+        for base in [self.base_dn, self.configuration_dn]:
+            res = self.ldb.search(base, scope=SCOPE_SUBTREE,
+                                  expression="(objectSid=S-1-5-17)",
+                                  attrs=["objectSid"])
+            matches += len(res)
+        self.assertGreater(matches, 1)
+
+        # A value that is deleted doesn't need to exist, the
+        # duplicate is handled like a missing object and the values
+        # are not present on the object.
+        #
+        # The second value lets extended_dn_store free the lookup
+        # of the first value and start the next lookup.
+        for i in range(3):
+            m = Message()
+            m.dn = Dn(self.ldb, user_dn)
+            m["seeAlso"] = MessageElement(["<SID=S-1-5-17>",
+                                           "<SID=S-1-5-11>"],
+                                          FLAG_MOD_DELETE,
+                                          "seeAlso")
+            try:
+                self.ldb.modify(m)
+                self.fail()
+            except LdbError as e:
+                (num, _) = e.args
+                self.assertEqual(num, ERR_NO_SUCH_ATTRIBUTE)
+
+            res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                                  attrs=["sAMAccountName"])
+            self.assertEqual(len(res), 1)
+
+        # A value that is added has to exist
+        m = Message()
+        m.dn = Dn(self.ldb, user_dn)
+        m["seeAlso"] = MessageElement(["<SID=S-1-5-17>",
+                                       "<SID=S-1-5-11>"],
+                                      FLAG_MOD_ADD,
+                                      "seeAlso")
+        try:
+            self.ldb.modify(m)
+            self.fail()
+        except LdbError as e:
+            (num, _) = e.args
+            self.assertEqual(num, ERR_CONSTRAINT_VIOLATION)
+
+        res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                              attrs=["seeAlso"])
+        self.assertEqual(len(res), 1)
+        self.assertNotIn("seeAlso", res[0])
+
+        delete_force(self.ldb, user_dn)
+
+    def test_extended_dn_duplicate_sid_deleted(self):
+        """Test DN values given as <SID=...> matching deleted objects
+
+        A deleted foreignSecurityPrincipal object keeps its objectSid
+        and adding the same foreign SID as a group member again creates
+        a new foreignSecurityPrincipal object, so the SID can match more
+        than two objects. The lookup of such a value must not be ended
+        while the search for it is still running.
+        """
+        rid = int.from_bytes(os.urandom(3), "little") + 1000
+        sid = "S-1-5-21-1111111111-2222222222-3333333333-%d" % rid
+        fsp_dn = "CN=%s,CN=ForeignSecurityPrincipals,%s" % (sid,
+                                                              self.base_dn)
+
+        user_name = "testextendeddnduplicatesiddeluser"
+        user_dn = "CN=%s,%s" % (user_name, self.base_dn)
+        delete_force(self.ldb, user_dn)
+        self.ldb.add({"dn": user_dn,
+                      "objectClass": "user",
+                      "sAMAccountName": user_name})
+
+        group_name = "testextendeddnduplicatesiddelgroup"
+        group_dn = "CN=%s,%s" % (group_name, self.base_dn)
+        delete_force(self.ldb, group_dn)
+        self.ldb.add({"dn": group_dn,
+                      "objectClass": "group",
+                      "sAMAccountName": group_name})
+
+        # Adding the foreign SID as a member creates the
+        # foreignSecurityPrincipal object, deleting it leaves a
+        # deleted object with the same objectSid.
+        for i in range(3):
+            m = Message()
+            m.dn = Dn(self.ldb, group_dn)
+            m["member"] = MessageElement("<SID=%s>" % sid,
+                                         FLAG_MOD_ADD,
+                                         "member")
+            self.ldb.modify(m)
+            if i < 2:
+                self.ldb.delete(fsp_dn)
+
+        res = self.ldb.search(self.base_dn, scope=SCOPE_SUBTREE,
+                              expression="(objectSid=%s)" % sid,
+                              attrs=["isDeleted"],
+                              controls=["show_deleted:1"])
+        self.assertEqual(len(res), 3)
+
+        # Without the fix the third match of the first value used
+        # the freed lookup.
+        for i in range(3):
+            m = Message()
+            m.dn = Dn(self.ldb, user_dn)
+            m["seeAlso"] = MessageElement(["<SID=%s>" % sid,
+                                           "<SID=S-1-5-11>"],
+                                          FLAG_MOD_DELETE,
+                                          "seeAlso")
+            try:
+                self.ldb.modify(m)
+                self.fail()
+            except LdbError as e:
+                (num, _) = e.args
+                self.assertEqual(num, ERR_NO_SUCH_ATTRIBUTE)
+
+            res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                                  attrs=["sAMAccountName"])
+            self.assertEqual(len(res), 1)
+
+        m = Message()
+        m.dn = Dn(self.ldb, user_dn)
+        m["seeAlso"] = MessageElement(["<SID=%s>" % sid,
+                                       "<SID=S-1-5-11>"],
+                                      FLAG_MOD_ADD,
+                                      "seeAlso")
+        try:
+            self.ldb.modify(m)
+            self.fail()
+        except LdbError as e:
+            (num, _) = e.args
+            self.assertEqual(num, ERR_CONSTRAINT_VIOLATION)
+
+        res = self.ldb.search(user_dn, scope=SCOPE_BASE,
+                              attrs=["seeAlso"])
+        self.assertEqual(len(res), 1)
+        self.assertNotIn("seeAlso", res[0])
+
+        delete_force(self.ldb, group_dn)
+        delete_force(self.ldb, fsp_dn)
+        delete_force(self.ldb, user_dn)
 
 class BaseDnTests(samba.tests.TestCase):
 
