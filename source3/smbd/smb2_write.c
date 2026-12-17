@@ -267,8 +267,7 @@ static bool smbd_smb2_write_cancel(struct tevent_req *req)
  * TrueNAS: the truenas_ros reactor of the channel writes the data
  * and sends the reply. smbd builds a reply that reports all of in_data as
  * written. smbd marks the file modified and breaks level 2 oplocks before
- * the write. schedule_aio_smb2_write() also breaks them before the write
- * ends.
+ * the write, as schedule_aio_smb2_write() does.
  */
 static NTSTATUS smbd_smb2_write_delegate(struct smbd_smb2_write_state *state,
 					 DATA_BLOB in_data)
@@ -282,9 +281,10 @@ static NTSTATUS smbd_smb2_write_delegate(struct smbd_smb2_write_state *state,
 	 * The normal path refuses a write outside vfs_valid_pwrite_range()
 	 * with NT_STATUS_INVALID_PARAMETER.
 	 *
-	 * With HA state, smbd writes the file itself. smb2_write_complete()
-	 * marks the handles dirty again after the write. A flush during the
-	 * write can mark them clean.
+	 * With HA state, smbd marked the handles dirty before this. A write of
+	 * a reactor does not call smb2_write_complete(), which marks the
+	 * handles dirty again after a flush during the write, so smbd does not
+	 * mark them clean while a reactor has a job on the file.
 	 */
 	if (!smbd_smb2_ros_delegable(state->smb2req) ||
 	    in_data.length == 0 ||
@@ -294,8 +294,7 @@ static NTSTATUS smbd_smb2_write_delegate(struct smbd_smb2_write_state *state,
 	    fsp->op == NULL ||
 	    fsp->print_file != NULL ||
 	    fsp->fsp_flags.posix_append ||
-	    fsp->fsp_flags.write_time_forced ||
-	    truenas_hastate_enabled())
+	    fsp->fsp_flags.write_time_forced)
 	{
 		return NT_STATUS_RETRY;
 	}

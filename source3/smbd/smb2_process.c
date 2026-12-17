@@ -50,6 +50,7 @@
 #include "lib/util/time_basic.h"
 #include "source3/lib/substitute.h"
 #include "source3/smbd/dir.h"
+#include "truenas_hastate/truenas_hastate.h"
 
 /* Internal message queue for deferred opens. */
 struct pending_message_list {
@@ -1421,6 +1422,8 @@ NTSTATUS smbd_add_connection(struct smbXsrv_client *client, int sock_fd,
 	/* for now we only have one connection */
 	DLIST_ADD_END(client->connections, xconn);
 	talloc_steal(client, xconn);
+
+	truenas_hastate_client_conns(client);
 
 	*_xconn = xconn;
 	TALLOC_FREE(frame);

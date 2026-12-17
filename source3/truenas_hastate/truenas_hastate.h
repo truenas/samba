@@ -11,19 +11,37 @@
 
 struct files_struct;
 struct messaging_context;
+struct tevent_context;
+struct smbXsrv_client;
+struct smbd_server_connection;
+struct GUID;
+struct smb2_lease_key;
+struct file_id;
 
 /* smbd children, see the call sites */
 NTSTATUS truenas_hastate_open(struct files_struct *fsp,
 			      bool reconnect);
+void truenas_hastate_closing(struct files_struct *fsp);
 void truenas_hastate_disconnect(struct files_struct *fsp);
 void truenas_hastate_close(struct files_struct *fsp);
-bool truenas_hastate_enabled(void);
 NTSTATUS truenas_hastate_dirty(struct files_struct *fsp);
 void truenas_hastate_flushed(struct files_struct *fsp);
-void truenas_hastate_update(struct files_struct *fsp);
+bool truenas_hastate_flush_delegable(struct files_struct *fsp);
+uint64_t truenas_hastate_flush_delegated(struct files_struct *fsp);
 void truenas_hastate_lease(struct files_struct *fsp,
 			   uint32_t old_state);
 void truenas_hastate_settle(void);
+void truenas_hastate_read_break(struct files_struct *fsp,
+				const struct GUID *client_guid,
+				const struct smb2_lease_key *lease_key,
+				uint32_t state,
+				uint16_t epoch);
+void truenas_hastate_lease_break_done(struct smbd_server_connection *sconn,
+				      uint32_t num_file_ids,
+				      const struct file_id *ids,
+				      const struct smb2_lease_key *key,
+				      uint32_t new_state);
+void truenas_hastate_oplock_break_done(struct files_struct *fsp);
 NTSTATUS truenas_hastate_locked(struct files_struct *fsp);
 void truenas_hastate_delete_on_close(struct files_struct *fsp,
 				     bool delete_on_close);
@@ -63,5 +81,14 @@ bool truenas_zfs_durable_cookie_pull(TALLOC_CTX *mem_ctx,
 
 /* smbd parent, before it accepts connections */
 void truenas_hastate_restore(struct messaging_context *msg_ctx);
+
+/*
+ * Resets the client connections of the other controller after a failover. The
+ * smbd parent calls this when it listens after the restore.
+ */
+void truenas_hastate_reset_clients(struct tevent_context *ev);
+
+/* An smbd worker calls this after it added or dropped a client connection. */
+void truenas_hastate_client_conns(struct smbXsrv_client *client);
 
 #endif /* _TRUENAS_HASTATE_H_ */

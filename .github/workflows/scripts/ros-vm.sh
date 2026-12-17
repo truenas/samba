@@ -52,6 +52,17 @@
 #      smbd does not panic, and its log shows that it passed messages to
 #      the main thread, at least one TREE_CONNECT among them. Without that
 #      the test of the deferral did not run.
+#   P9 Two clients open and delete the same file at the same time, with the
+#      reactors on and off. Their smbd processes wait for each other at the
+#      share mode lock. smbd must answer each request
+#      (smb2.ros-inline.share-mode-wait).
+#  P10 A compound has a write-through WRITE before its last request, with
+#      the reactors on and off. smbd waits for the fsync on an event loop of
+#      its own, and vfs_io_uring must not use its ring for this fsync.
+#  P11 A client writes files while the connection of another client, which
+#      caches them, ends. A reconnect must not give the read caching of a
+#      written file back, with the reactors on and off
+#      (truenas.reconnect.write_race).
 #
 # To run outside the VM, set ROS_POOL empty (no pool and no stop of other
 # daemons) and ROS_DIR to a directory on slow storage. Set ROS_TN_DIR to
@@ -527,6 +538,22 @@ for transport in on off; do
 			bad P7b "$name: [tnplain] another status, or a panic"
 		;;
 	esac
+
+	step "P9: $name, two clients open and delete the same file"
+	SHARE=tn torture "p9-$transport" smb2.ros-inline.share-mode-wait &&
+		ok P9 "$name: smbd answered each request" ||
+		bad P9 "$name: a request got no answer"
+
+	step "P10: $name, a write-through WRITE in a compound"
+	SHARE=tn torture "p10-$transport" \
+		smb2.compound.create-write-through-close &&
+		ok P10 "$name: smbd answered the compound" ||
+		bad P10 "$name: a request of the compound failed"
+
+	step "P11: $name, writes during the disconnect of another client"
+	SHARE=tn torture "p11-$transport" truenas.reconnect.write_race &&
+		ok P11 "$name: no written file came back" ||
+		bad P11 "$name: a reconnect had the wrong result"
 done
 
 # P8: the messages of P5, P6 and P7 that only the main thread runs go

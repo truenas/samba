@@ -43,7 +43,6 @@ impl Header {
 #[derive(Debug, Default)]
 pub struct Store {
     records: BTreeMap<u64, Record>,
-    bytes: usize,
 }
 
 /// Returns the size that `r` counts against the byte limits of the daemon.
@@ -57,35 +56,19 @@ impl Store {
     pub fn apply(&mut self, op: Op) {
         match op {
             Op::Put(record) => {
-                self.bytes += charge(&record);
-                if let Some(old) = self.records.insert(record.id, record) {
-                    self.bytes -= charge(&old);
-                }
+                self.records.insert(record.id, record);
             }
             Op::Del(id) => {
-                if let Some(old) = self.records.remove(&id) {
-                    self.bytes -= charge(&old);
-                }
+                self.records.remove(&id);
             }
             // A mark for the header of the standby, see `Standby`.
             Op::Synced => {}
         }
     }
 
-    /// Removes every record that `owner` holds, except the records of the
-    /// processes in `keep`. `owner` is a process that exited. Disconnected
-    /// handles have no owner. Their records stay. Returns the removed ids in
-    /// id order.
-    pub fn forget_owner(&mut self, owner: Owner, keep: &[Owner]) -> Vec<u64> {
-        let gone = self.owned_by(owner, keep);
-        for id in &gone {
-            self.apply(Op::Del(*id));
-        }
-        gone
-    }
-
     /// Returns the ids of the records that `owner` holds, in id order,
     /// except the records of the processes in `keep`. See `Owner::matches`.
+    /// Disconnected handles have no owner.
     pub fn owned_by(&self, owner: Owner, keep: &[Owner]) -> Vec<u64> {
         self.records
             .iter()
@@ -97,7 +80,6 @@ impl Store {
     /// Removes every record.
     pub fn clear(&mut self) {
         self.records.clear();
-        self.bytes = 0;
     }
 
     /// Returns the number of records.
@@ -108,11 +90,6 @@ impl Store {
     /// Returns true if there are no records.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
-    }
-
-    /// Returns the sum of `charge` over all records.
-    pub fn bytes(&self) -> usize {
-        self.bytes
     }
 
     /// Returns a page of records with an id at or above `cursor`, in id
@@ -155,23 +132,20 @@ mod tests {
     use crate::proto::tests::record;
 
     #[test]
-    fn put_replace_delete_keep_the_byte_count() {
+    fn a_put_replaces_the_record_of_its_id_and_a_delete_removes_it() {
         let mut s = Store::default();
         s.apply(Op::Put(record(1, 10, b"aaaa")));
         s.apply(Op::Put(record(2, 10, b"bb")));
-        assert_eq!(
-            s.bytes(),
-            charge(&record(1, 10, b"aaaa")) + charge(&record(2, 10, b"bb"))
-        );
         s.apply(Op::Put(record(1, 11, b"a")));
         s.apply(Op::Del(2));
         s.apply(Op::Del(3));
-        assert_eq!(s.len(), 1);
-        assert_eq!(s.bytes(), charge(&record(1, 11, b"a")));
+        assert_eq!(s.page(0, usize::MAX).0, vec![record(1, 11, b"a")]);
+        s.clear();
+        assert!(s.is_empty());
     }
 
     #[test]
-    fn forget_owner_keeps_other_processes_and_disconnected_handles() {
+    fn owned_by_skips_other_processes_and_disconnected_handles() {
         let mut s = Store::default();
         s.apply(Op::Put(record(1, 10, b"x")));
         s.apply(Op::Put(record(2, 20, b"x")));
@@ -183,10 +157,8 @@ mod tests {
             pid: 10,
             unique_id: 7,
         };
-        assert_eq!(s.forget_owner(ten, &[]), vec![1]);
-        assert_eq!(s.forget_owner(Owner::DISCONNECTED, &[]), Vec::<u64>::new());
-        assert_eq!(s.len(), 3);
-        assert_eq!(s.bytes(), 3 * charge(&record(2, 20, b"x")));
+        assert_eq!(s.owned_by(ten, &[]), vec![1]);
+        assert_eq!(s.owned_by(Owner::DISCONNECTED, &[]), Vec::<u64>::new());
     }
 
     #[test]
@@ -221,7 +193,7 @@ mod tests {
         s.apply(Op::Put(other));
         s.apply(Op::Put(record(3, 11, b"x")));
         assert_eq!(
-            s.forget_owner(
+            s.owned_by(
                 Owner {
                     pid: 10,
                     unique_id: 0
@@ -230,6 +202,5 @@ mod tests {
             ),
             vec![1, 2]
         );
-        assert_eq!(s.len(), 1);
     }
 }

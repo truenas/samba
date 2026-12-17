@@ -29,8 +29,9 @@
  *	Opens the durable handles in the list below. Waits 2 s, one tick
  *	after the records are sent. Then locks C and changes J, K, M, N and
  *	P. Waits until torture:durable_late_lock_secs seconds after the
- *	opens, default 0. Then locks I and changes O. Writes the client state
- *	to FILE. Keeps the connection open for torture:durable_hold seconds.
+ *	opens, default 0. Then locks I and changes O and R. Writes the client
+ *	state to FILE. Keeps the connection open for torture:durable_hold
+ *	seconds.
  *  --option=torture:durable_phase=reconnect --option=torture:durable_state=FILE
  *	--option=torture:durable_state_out=FILE2
  *	Reconnects the handles that verify expects to be restored, except E.
@@ -79,6 +80,8 @@
  *  Q  v2, RWH lease, flushed, holds a byte range lock. A second lease of
  *     the client breaks it to RH. Never restored: a disconnect closes it,
  *     as H.
+ *  R  v2, RWH lease, flushed. A second lease of the client breaks it to RH,
+ *     and the client does not answer. Restored with RWH.
  *
  * torture:durable_gone lists the letters of the handles that the caller
  * changed on disk while they were disconnected. These handles must not be
@@ -89,8 +92,10 @@
  */
 
 #include "includes.h"
+#include <tevent.h>
 #include "libcli/smb2/smb2.h"
 #include "libcli/smb2/smb2_calls.h"
+#include "lib/util/util_file.h"
 #include "torture/torture.h"
 #include "torture/util.h"
 #include "torture/smb2/proto.h"
@@ -121,6 +126,8 @@ struct td_handle {
 	bool sibling_truncate;	/* overwritten through a second handle */
 	bool other_delete;	/* delete on close through a second client */
 	bool sibling_upgrade;	/* write caching through a second handle */
+	bool no_ack;		/* the client does not answer a break */
+	bool broken;		/* smbd sent the break of a no_ack handle */
 	/* client state, saved in the state file */
 	struct smb2_handle h;
 	struct GUID create_guid;
@@ -166,6 +173,8 @@ static struct td_handle td_handles[] = {
 	  .sibling_upgrade = true },
 	{ .tag = 'Q', .name = TD_DIR "\\durable_q.dat", .version = 2,
 	  .lease = true, .flush = true, .lock = true, .break_write = true },
+	{ .tag = 'R', .name = TD_DIR "\\durable_r.dat", .version = 2,
+	  .lease = true, .flush = true, .no_ack = true },
 };
 
 static void td_pattern(uint8_t *buf, size_t len, char tag)
@@ -336,7 +345,7 @@ static void td_break_acked(struct smb2_request *req)
 	(void)smb2_lease_break_ack_recv(req, &ack);
 }
 
-/* Acknowledge each lease break with the new state. */
+/* Acknowledge a lease break with the new state unless no_ack is set. */
 static bool td_lease_handler(struct smb2_transport *transport,
 			     const struct smb2_lease_break *lb,
 			     void *private_data)
@@ -347,9 +356,19 @@ static bool td_lease_handler(struct smb2_transport *transport,
 		.in.lease.lease_state = lb->new_lease_state,
 	};
 	struct smb2_request *req = NULL;
+	size_t i;
 
 	if (!(lb->break_flags & SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED)) {
 		return true;
+	}
+	for (i = 0; i < ARRAY_SIZE(td_handles); i++) {
+		struct td_handle *t = &td_handles[i];
+
+		if (t->no_ack &&
+		    (t->lease_key == io.in.lease.lease_key.data[0])) {
+			t->broken = true;
+			return true;
+		}
 	}
 	req = smb2_lease_break_ack_send(tree, &io);
 	if (req != NULL) {
@@ -459,6 +478,37 @@ done:
 	talloc_free(tree);
 	talloc_free(buf);
 	return ret;
+}
+
+/*
+ * Open the file of t with another lease and cancel the open. The open breaks
+ * the write caching of t, and td_lease_handler() does not answer the break.
+ */
+static bool td_unanswered_break(struct torture_context *tctx,
+				struct smb2_tree *tree,
+				struct td_handle *t)
+{
+	struct smb2_request *req = NULL;
+	struct smb2_create io;
+	struct smb2_lease ls;
+	NTSTATUS status;
+
+	ZERO_STRUCT(io);
+	smb2_lease_create(&io, &ls, false, td_final_name(t), t->lease_key ^ 1,
+			  smb2_util_lease_state("RH"));
+	req = smb2_create_send(tree, &io);
+	torture_assert(tctx, req != NULL, "sending the second open");
+	while (!t->broken || !req->cancel.can_cancel) {
+		torture_assert(tctx, req->state <= SMB2_REQUEST_RECV,
+			       "the second open did not wait");
+		torture_assert(tctx, tevent_loop_once(tctx->ev) == 0,
+			       "running the event loop");
+	}
+	smb2_cancel(req);
+	status = smb2_create_recv(req, tctx, &io);
+	torture_assert_ntstatus_equal(tctx, status, NT_STATUS_CANCELLED,
+				      "second open");
+	return true;
 }
 
 /*
@@ -643,6 +693,13 @@ static bool td_prepare(struct torture_context *tctx,
 					    ret, done, "second client");
 			torture_comment(tctx, "%c: delete on close by a second "
 					"client\n", t->tag);
+		}
+		if (t->no_ack) {
+			torture_assert_goto(tctx,
+					    td_unanswered_break(tctx, tree, t),
+					    ret, done, "second lease");
+			torture_comment(tctx, "%c: break not answered\n",
+					t->tag);
 		}
 	}
 
@@ -1241,6 +1298,378 @@ static bool test_truenas_durable_fileid(struct torture_context *tctx,
 	return true;
 }
 
+/*
+ * A write that breaks the read caching of another lease must not change the
+ * file before the standby has the break marker of the lease. A failover
+ * between the change and the marker would restore the read caching after the
+ * change.
+ *
+ * Client Y holds a durable handle of the file with an RH lease. The test stops
+ * the truenas_smbhad of smbd with SIGSTOP. Client X then writes the file with
+ * write through, because the reactors do not run such a write and smbd runs it
+ * as an aio write. Client Z reads the file 2 s later and must get the old
+ * data. After the test continues the daemon with SIGCONT, the write must
+ * succeed, and Z must read the new data. Each client has its own client GUID,
+ * so smbd serves each client in its own process.
+ *
+ * torture:durable_stop_pid is the pid of the truenas_smbhad, and the test
+ * fails if it is not set. smbd waits at most 10 s for the daemon, so the read
+ * must come before that.
+ */
+
+#define TD_ORDER_DIR		"truenas_durable_order"
+#define TD_ORDER_NAME		TD_ORDER_DIR "\\write_order.dat"
+#define TD_ORDER_LEN		4096
+#define TD_ORDER_MSEC		2000
+#define TD_ORDER_MAX_SECS	8.0
+
+static void td_time_up(struct tevent_context *ev,
+		       struct tevent_timer *te,
+		       struct timeval now,
+		       void *private_data)
+{
+	bool *up = private_data;
+
+	*up = true;
+}
+
+static bool td_run_events(struct torture_context *tctx, uint32_t msec)
+{
+	struct tevent_timer *te = NULL;
+	bool up = false;
+
+	te = tevent_add_timer(tctx->ev,
+			      tctx,
+			      timeval_current_ofs_msec(msec),
+			      td_time_up,
+			      &up);
+	if (te == NULL) {
+		return false;
+	}
+	while (!up) {
+		if (tevent_loop_once(tctx->ev) != 0) {
+			TALLOC_FREE(te);
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool td_connect(struct torture_context *tctx,
+		       struct smb2_tree *tree0,
+		       struct smb2_tree **tree)
+{
+	struct smbcli_options options = tree0->session->transport->options;
+
+	options.client_guid = GUID_random();
+	return torture_smb2_connection_ext(tctx, 0, &options, tree);
+}
+
+/* Open the file without a lease and without durability. */
+static NTSTATUS td_order_open(struct smb2_tree *tree,
+			      TALLOC_CTX *mem_ctx,
+			      uint32_t access,
+			      uint32_t disposition,
+			      struct smb2_handle *h)
+{
+	struct smb2_create io = {
+		.in.fname = TD_ORDER_NAME,
+		.in.desired_access = access,
+		.in.share_access = NTCREATEX_SHARE_ACCESS_MASK,
+		.in.create_disposition = disposition,
+		.in.file_attributes = FILE_ATTRIBUTE_NORMAL,
+		.in.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION,
+	};
+	NTSTATUS status;
+
+	status = smb2_create(tree, mem_ctx, &io);
+	if (NT_STATUS_IS_OK(status)) {
+		*h = io.out.file.handle;
+	}
+	return status;
+}
+
+/* Read the file through h. *same tells whether the data equals want. */
+static NTSTATUS td_order_read(struct smb2_tree *tree,
+			      TALLOC_CTX *mem_ctx,
+			      struct smb2_handle h,
+			      const uint8_t *want,
+			      bool *same)
+{
+	struct smb2_read rd = {
+		.in.file.handle = h,
+		.in.length = TD_ORDER_LEN,
+	};
+	NTSTATUS status;
+
+	status = smb2_read(tree, mem_ctx, &rd);
+	*same = NT_STATUS_IS_OK(status) &&
+		(rd.out.data.length == TD_ORDER_LEN) &&
+		(memcmp(rd.out.data.data, want, TD_ORDER_LEN) == 0);
+	talloc_free(rd.out.data.data);
+	return status;
+}
+
+static bool test_truenas_durable_write_order(struct torture_context *tctx,
+					     struct smb2_tree *tree)
+{
+	int pid = torture_setting_int(tctx, "durable_stop_pid", 0);
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	uint8_t *old_data = talloc_array(mem_ctx, uint8_t, TD_ORDER_LEN);
+	uint8_t *new_data = talloc_array(mem_ctx, uint8_t, TD_ORDER_LEN);
+	struct smb2_tree *xtree = NULL;
+	struct smb2_tree *ztree = NULL;
+	struct smb2_handle dirh;
+	struct smb2_handle xh = { .data = { 0, 0 } };
+	struct smb2_handle yh = { .data = { 0, 0 } };
+	struct smb2_handle zh = { .data = { 0, 0 } };
+	struct smb2_request *wreq = NULL;
+	struct smb2_create io;
+	struct smb2_lease ls;
+	struct smb2_write wr;
+	struct timeval start;
+	bool stopped = false;
+	bool ended = false;
+	bool same = false;
+	double secs;
+	NTSTATUS status;
+	bool ret = true;
+
+	if (pid <= 0) {
+		torture_fail(tctx, "needs torture:durable_stop_pid\n");
+	}
+	torture_assert(tctx,
+		       (old_data != NULL) && (new_data != NULL),
+		       "no memory");
+	td_pattern(old_data, TD_ORDER_LEN, 'Y');
+	td_pattern(new_data, TD_ORDER_LEN, 'X');
+
+	smb2_deltree(tree, TD_ORDER_DIR);
+	status = torture_smb2_testdir(tree, TD_ORDER_DIR, &dirh);
+	torture_assert_ntstatus_ok(tctx, status, "creating " TD_ORDER_DIR);
+	smb2_util_close(tree, dirh);
+
+	torture_assert_goto(tctx, td_connect(tctx, tree, &xtree), ret, done,
+			    "connecting client X");
+	torture_assert_goto(tctx, td_connect(tctx, tree, &ztree), ret, done,
+			    "connecting client Z");
+
+	status = td_order_open(xtree,
+			       mem_ctx,
+			       SEC_FILE_READ_DATA | SEC_FILE_WRITE_DATA |
+				       SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OVERWRITE_IF,
+			       &xh);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"open of client X");
+	status = smb2_util_write(xtree, xh, old_data, 0, TD_ORDER_LEN);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"write of the old data");
+
+	tree->session->transport->lease.handler = td_lease_handler;
+	tree->session->transport->lease.private_data = tree;
+	ZERO_STRUCT(io);
+	smb2_lease_create(&io, &ls, false, TD_ORDER_NAME,
+			  random() | ((uint64_t)'Y' << 56),
+			  smb2_util_lease_state("RH"));
+	io.in.durable_open_v2 = true;
+	io.in.create_guid = GUID_random();
+	io.in.timeout = UINT32_MAX;
+	status = smb2_create(tree, mem_ctx, &io);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"durable open of client Y");
+	yh = io.out.file.handle;
+	torture_assert_goto(tctx, io.out.durable_open_v2, ret, done,
+			    "no durable v2 grant");
+	torture_assert_int_equal_goto(tctx,
+				      io.out.lease_response.lease_state,
+				      smb2_util_lease_state("RH"),
+				      ret, done, "lease state of client Y");
+
+	status = td_order_open(ztree,
+			       mem_ctx,
+			       SEC_FILE_READ_DATA | SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OPEN,
+			       &zh);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"open of client Z");
+
+	torture_assert_goto(tctx, kill(pid, SIGSTOP) == 0, ret, done,
+			    "stopping truenas_smbhad");
+	stopped = true;
+
+	ZERO_STRUCT(wr);
+	wr.in.file.handle = xh;
+	wr.in.offset = 0;
+	wr.in.data = data_blob_const(new_data, TD_ORDER_LEN);
+	/* The high half of unknown2 holds the flags. */
+	wr.in.unknown2 = (uint64_t)SMB2_WRITEFLAG_WRITE_THROUGH << 32;
+	start = timeval_current();
+	wreq = smb2_write_send(xtree, &wr);
+	torture_assert_goto(tctx, wreq != NULL, ret, done,
+			    "sending the write");
+	torture_assert_goto(tctx, td_run_events(tctx, TD_ORDER_MSEC), ret,
+			    done, "running the event loop");
+
+	status = td_order_read(ztree, mem_ctx, zh, old_data, &same);
+	ended = (wreq->state >= SMB2_REQUEST_DONE);
+	secs = timeval_elapsed(&start);
+	if (kill(pid, SIGCONT) == 0) {
+		stopped = false;
+	}
+	torture_comment(tctx, "read %.1f s after the write: %s data, write "
+			"%s\n", secs, same ? "old" : "other",
+			ended ? "ended" : "waits");
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"read of client Z during the write");
+	torture_assert_goto(tctx, secs < TD_ORDER_MAX_SECS, ret, done,
+			    "the read came too late");
+	torture_assert_goto(tctx, !ended, ret, done,
+			    "the write did not wait for truenas_smbhad");
+	torture_assert_goto(tctx, same, ret, done,
+			    "the write changed the file before the standby "
+			    "had the break marker");
+	torture_assert_goto(tctx, !stopped, ret, done,
+			    "continuing truenas_smbhad");
+
+	status = smb2_write_recv(wreq, &wr);
+	wreq = NULL;
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"write of client X");
+	torture_assert_int_equal_goto(tctx, wr.out.nwritten, TD_ORDER_LEN,
+				      ret, done, "written length");
+	status = td_order_read(ztree, mem_ctx, zh, new_data, &same);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"read of client Z after the write");
+	torture_assert_goto(tctx, same, ret, done,
+			    "client Z does not read the new data");
+done:
+	if (stopped) {
+		(void)kill(pid, SIGCONT);
+	}
+	if (wreq != NULL) {
+		(void)smb2_write_recv(wreq, &wr);
+	}
+	if (!smb2_util_handle_empty(xh)) {
+		smb2_util_close(xtree, xh);
+	}
+	if (!smb2_util_handle_empty(zh)) {
+		smb2_util_close(ztree, zh);
+	}
+	if (!smb2_util_handle_empty(yh)) {
+		smb2_util_close(tree, yh);
+	}
+	talloc_free(xtree);
+	talloc_free(ztree);
+	smb2_deltree(tree, TD_ORDER_DIR);
+	talloc_free(mem_ctx);
+	return ret;
+}
+
+/*
+ * Client Y has a durable handle with an RH lease and caches the file. Client X
+ * writes the file and disconnects. Y does not learn of the write, so a failover
+ * must not restore the handle of Y. On a dataset with sync=always, the restore
+ * does not check the change cookie of the handle, because Y wrote the file.
+ *
+ * The test writes the empty file torture:durable_state when the smbd process of
+ * X is gone, and then it waits for torture:durable_hold seconds. During this
+ * time, the caller makes the failover and checks the number of restored handles
+ * in the log of smbd.
+ *
+ * torture:durable_stale is one of these values.
+ *  before	Y disconnects before the write, so smbd cannot send the break.
+ *  after	Y disconnects after the write and does not answer the break.
+ *  never	Y stays connected and does not answer the break.
+ */
+static bool test_truenas_durable_stale_cache(struct torture_context *tctx,
+					     struct smb2_tree *tree)
+{
+	const char *when = torture_setting_string(tctx, "durable_stale",
+						  "before");
+	const char *state = torture_setting_string(tctx, "durable_state",
+						   NULL);
+	int hold = torture_setting_int(tctx, "durable_hold", 0);
+	TALLOC_CTX *mem_ctx = talloc_new(tctx);
+	uint8_t *data = talloc_array(mem_ctx, uint8_t, TD_ORDER_LEN);
+	struct smb2_tree *xtree = NULL;
+	struct smb2_tree *ytree = NULL;
+	struct smb2_handle dirh;
+	struct smb2_handle xh;
+	struct smb2_create io;
+	struct smb2_lease ls;
+	NTSTATUS status;
+	bool ret = true;
+
+	torture_assert(tctx, state != NULL, "needs torture:durable_state\n");
+	torture_assert(tctx, data != NULL, "no memory");
+	smb2_deltree(tree, TD_ORDER_DIR);
+	status = torture_smb2_testdir(tree, TD_ORDER_DIR, &dirh);
+	torture_assert_ntstatus_ok(tctx, status, "creating " TD_ORDER_DIR);
+	smb2_util_close(tree, dirh);
+
+	torture_assert_goto(tctx, td_connect(tctx, tree, &xtree), ret, done,
+			    "connecting client X");
+	status = td_order_open(xtree,
+			       mem_ctx,
+			       SEC_FILE_READ_DATA | SEC_FILE_WRITE_DATA |
+				       SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OVERWRITE_IF,
+			       &xh);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"open of client X");
+
+	torture_assert_goto(tctx, td_connect(tctx, tree, &ytree), ret, done,
+			    "connecting client Y");
+	ZERO_STRUCT(io);
+	smb2_lease_create(&io, &ls, false, TD_ORDER_NAME,
+			  random() | ((uint64_t)'Y' << 56),
+			  smb2_util_lease_state("RH"));
+	io.in.durable_open = true;
+	status = smb2_create(ytree, mem_ctx, &io);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"durable open of client Y");
+	torture_assert_goto(tctx, io.out.durable_open, ret, done,
+			    "no durable v1 grant");
+	td_pattern(data, TD_ORDER_LEN, 'Y');
+	status = smb2_util_write(ytree, io.out.file.handle, data, 0,
+				 TD_ORDER_LEN);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"write of client Y");
+	/* The next tick sends the record of the handle. */
+	torture_assert_goto(tctx, td_run_events(tctx, 1000), ret, done,
+			    "running the event loop");
+	if (strequal(when, "before")) {
+		TALLOC_FREE(ytree);
+		/* smbd disconnects the handle. */
+		torture_assert_goto(tctx, td_run_events(tctx, 1000), ret,
+				    done, "running the event loop");
+	}
+
+	td_pattern(data, TD_ORDER_LEN, 'X');
+	status = smb2_util_write(xtree, xh, data, 0, TD_ORDER_LEN);
+	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
+					"write of client X");
+	TALLOC_FREE(xtree);
+	if (strequal(when, "after")) {
+		/* smbd sends the break. */
+		torture_assert_goto(tctx, td_run_events(tctx, 1000), ret,
+				    done, "running the event loop");
+		TALLOC_FREE(ytree);
+	}
+	/* The smbd processes of the disconnected clients exit. */
+	torture_assert_goto(tctx, td_run_events(tctx, 1000), ret, done,
+			    "running the event loop");
+	torture_assert_goto(tctx, file_save(state, "", 0), ret, done,
+			    "writing torture:durable_state");
+	smb_msleep(hold * 1000);
+done:
+	talloc_free(xtree);
+	talloc_free(ytree);
+	talloc_free(mem_ctx);
+	return ret;
+}
+
 void torture_truenas_durable_suite(struct torture_suite *suite)
 {
 	struct torture_suite *durable = torture_suite_create(
@@ -1252,5 +1681,9 @@ void torture_truenas_durable_suite(struct torture_suite *suite)
 				     test_truenas_durable_bench);
 	torture_suite_add_1smb2_test(durable, "fileid",
 				     test_truenas_durable_fileid);
+	torture_suite_add_1smb2_test(durable, "write_order",
+				     test_truenas_durable_write_order);
+	torture_suite_add_1smb2_test(durable, "stale_cache",
+				     test_truenas_durable_stale_cache);
 	torture_suite_add_suite(suite, durable);
 }

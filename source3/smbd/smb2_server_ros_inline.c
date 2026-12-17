@@ -199,6 +199,12 @@ static void smbd_smb2_ros_thread_begin(void)
 	smbd_smb2_ros_inline_ready = true;
 }
 
+/* Returns true if this thread runs smbd code for a reactor now. */
+bool smbd_smb2_ros_inline_running(void)
+{
+	return smbd_smb2_ros_inline_xconn != NULL;
+}
+
 /*
  * The main thread waits in epoll_wait() without the lock. epoll_wait()
  * can return any fd event of its event context. So a reactor must not

@@ -15,7 +15,11 @@
 # epoch file is on the pool. Each case runs
 # truenas.durable.restore: "prepare" opens durable handles and holds the
 # connection while the server goes away, "verify" reconnects them with
-# the saved client state.
+# the saved client state. These cases run another test:
+#   writeorder               truenas.durable.write_order
+#   keepconn                 truenas.durable.bench
+#   stalecache, stalerestart,
+#   stalebreak, staleopen    truenas.durable.stale_cache
 #
 # For a run outside the VM, the environment can set DURABLE_SHARE,
 # DURABLE_DATASET (empty: no ZFS), DURABLE_EPOCH, DURABLE_WORK,
@@ -43,7 +47,7 @@ HD="$WORK/hd"
 SUITES="smb2.durable-open smb2.durable-v2-open smb2.durable-open-disconnect
 	smb2.durable-v2-delay smb2.lease smb2.oplock smb2.lock smb2.replay"
 NOHA_SUITES="smb2.durable-open smb2.durable-v2-open"
-ALL=ABCDEFGHIJKLMNOPQ
+ALL=ABCDEFGHIJKLMNOPQR
 CASE=setup
 LOG="$OUT/setup.smbd.log"
 STATE="$WORK/state.txt"
@@ -132,7 +136,9 @@ winbindd_up() {
 # $1: smb.conf. $2: a or b (b: the socket of B).
 # $3: nowait: do not wait until smbd listens.
 smbd_up() {
-	local cmd="exec $SMBD -F --no-process-group -s $1 --debug-stdout -d1"
+	local cmd="exec $SMBD -F --no-process-group -s $1 --debug-stdout"
+
+	cmd="$cmd -d${SMBD_LEVEL:-1}"
 
 	winbindd_up
 	if [ "$2" = b ]; then
@@ -311,8 +317,8 @@ verify() {
 	echo "$CASE: PASSED (gone '${1}')"
 	grep -h 'durable handles after' "$LOG" | tail -1 |
 		sed 's/^.*durable handles/  durable handles/'
-	grep '^[A-Q]: reconnect' "$out" | sort |
-		sed -E -e 's/^([A-Q]): reconnect [^:]*: NT_STATUS_/\1 /' \
+	grep '^[A-R]: reconnect' "$out" | sort |
+		sed -E -e 's/^([A-R]): reconnect [^:]*: NT_STATUS_/\1 /' \
 			-e 's/ OK$/ ok/' -e 's/ OBJECT_NAME_NOT_FOUND$/ gone/' |
 		tr '\n' ' ' | sed 's/^/  /'
 	echo
@@ -376,6 +382,124 @@ check_panic() {
 	fi
 }
 
+# Restart daemon B, so that daemon A sends its records to B again, and print
+# the number of records.
+resync_b() {
+	local n
+	n=$(hd_lines a)
+	hd_down b TERM
+	hd_up b
+	hd_wait a "protected:" "$n"
+	tail -n +"$((n + 1))" "$(hd_log a)" |
+		sed -n 's/^.*resyncing the standby: \([0-9]*\) rec.*/\1/p'
+}
+
+# A write that breaks the read caching of a lease waits for the standby before
+# it changes the file. The test stops daemon A during the write and continues
+# it later. The clients close their handles and disconnect right after the
+# write. The break marker must stay when the smbd process exits, and cleanupd
+# must delete it later.
+write_order() {
+	local out="$OUT/$CASE.txt" pid n
+
+	hd_start
+	smbd_up "$WORK/smb-marker5.conf" a
+	pid=$(cat "$HD/a.pid")
+	if ! torture "$out" --option=torture:durable_stop_pid="$pid" \
+		truenas.durable.write_order; then
+		kill -CONT "$pid" 2> /dev/null || true
+		cat "$out"
+		tail -60 "$LOG"
+		fail "truenas.durable.write_order failed"
+	fi
+	grep '^read ' "$out" | sed 's/^/  /'
+	n=$(resync_b)
+	[ "$n" -ge 1 ] || fail "the break marker is gone"
+	sleep 8
+	n=$(resync_b)
+	[ "$n" -eq 0 ] || fail "$n records are left"
+	echo "$CASE: PASSED"
+	smbd_down TERM
+	hd_stop
+	check_panic
+}
+
+# smbd keeps its connection to daemon A while the daemon runs. The reply to a
+# call of a reactor thread also wakes the main thread, which must not take it
+# for the end of the connection. smbd must still see a restart of the daemon.
+keep_connection() {
+	local out="$OUT/$CASE.txt" msg='truenas_smbhad closed the connection' n
+
+	hd_start
+	SMBD_LEVEL=3
+	smbd_up "$WORK/smb-on.conf" a
+	SMBD_LEVEL=1
+	if ! torture "$out" --option=torture:durable_bench=lock \
+		--option=torture:durable_bench_secs=2 \
+		--option=torture:durable_bench_out="$WORK/lock.txt" \
+		truenas.durable.bench; then
+		cat "$out"
+		fail "truenas.durable.bench failed"
+	fi
+	n=$(grep -c "$msg" "$LOG" || true)
+	echo "  $(head -1 "$WORK/lock.txt"), $n lost connections"
+	[ "$n" -eq 0 ] || fail "smbd lost its connection to a running daemon"
+	prepare
+	hd_restart_a
+	sleep 1
+	grep -q "$msg" "$LOG" || fail "smbd did not see the restart"
+	stop_client
+	echo "$CASE: PASSED"
+	smbd_down TERM
+	hd_stop
+	check_panic
+}
+
+# Client Y caches a file. Client X changes the file and disconnects, and Y does
+# not learn of the change, so a failover must not restore the handle of Y. In
+# the case stalecache, the break marker of the process of X drops the handle.
+# In the other cases, daemon A restarts before the failover, and no process has
+# the marker.
+stale_cache() { # $1: when Y loses its connection
+	local out="$OUT/$CASE.txt" msg='durable handles after failover:'
+
+	if [ -z "$DATASET" ]; then
+		echo "$CASE: SKIPPED, no ZFS"
+		return 0
+	fi
+	zfs set sync=always "$DATASET"
+	hd_start
+	smbd_up "$WORK/smb-on.conf" a
+	rm -f "$STATE"
+	setsid "$SMBTORTURE" //127.0.0.1/zdurable -p "$PORT" -U "$CREDS" \
+		--option=torture:durable_stale="$1" \
+		--option=torture:durable_state="$STATE" \
+		--option=torture:durable_hold=600 \
+		truenas.durable.stale_cache > "$out" 2>&1 < /dev/null &
+	PREP=$!
+	wait_file "$STATE" "$out"
+	case $CASE:$(resync_b) in
+	*:2) ;;
+	stalebreak:1) ;; # The disconnect closed the handle.
+	*) fail "daemon A does not have the handle and the marker";;
+	esac
+	if [ "$CASE" != stalecache ]; then
+		hd_restart_a
+		sleep 3
+	fi
+	smbd_down KILL; hd_down a KILL; hd_promote_b
+	stop_client
+	smbd_up "$WORK/smb-on.conf" b
+	zfs inherit sync "$DATASET"
+	grep -h "$msg" "$LOG" | tail -1 | sed 's/^.*durable/  durable/'
+	grep -q "$msg restored 0 " "$LOG" ||
+		fail "the failover restored a handle with old data"
+	echo "$CASE: PASSED"
+	smbd_down TERM
+	hd_stop
+	check_panic
+}
+
 setup() {
 	# An earlier test can leave smbd and winbindd running.
 	smbd_down TERM
@@ -404,7 +528,8 @@ setup() {
 	write_conf "$WORK/smb-off.conf" off
 	write_conf "$WORK/smb-noha.conf" noha
 	write_conf "$WORK/smb-tick5.conf" on "truenas smbhad:tick ms = 5000"
-	for c in on off noha tick5; do
+	write_conf "$WORK/smb-marker5.conf" on "truenas smbhad:marker secs = 5"
+	for c in on off noha tick5 marker5; do
 		"$TESTPARM" -s "$WORK/smb-$c.conf" > /dev/null 2>&1 ||
 			fail "testparm $WORK/smb-$c.conf"
 	done
@@ -453,6 +578,13 @@ run_case() { # $1: the case
 	STATE="$WORK/state-$CASE.txt"
 	state=$STATE
 	smbd_down KILL
+	case $CASE in
+	writeorder) write_order; return 0;;
+	keepconn) keep_connection; return 0;;
+	stalecache|stalerestart) stale_cache before; return 0;;
+	stalebreak) stale_cache after; return 0;;
+	staleopen) stale_cache never; return 0;;
+	esac
 	if [ "$CASE" = lockfail ]; then
 		# The first tick (5 s) sends I. The client locks I at 7 s.
 		# A queued delete waits for the next tick. The failover comes
@@ -474,6 +606,10 @@ run_case() { # $1: the case
 		smbd_down KILL; smbd_up "$conf" a; gone=$ALL;;
 	failover|lockfail)
 		smbd_down KILL; hd_down a KILL; hd_promote_b
+		smbd_up "$conf" b;;
+	planned)
+		# smbd disconnects the handles before it exits.
+		smbd_down TERM; hd_down a KILL; hd_promote_b
 		smbd_up "$conf" b;;
 	restartfail)
 		# The restart cleared the copy: the failover restores

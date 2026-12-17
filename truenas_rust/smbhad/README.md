@@ -17,6 +17,17 @@ synced and exits with 0 once the standby has the mark. The standby voids
 the mark on any later change to the copy, or if the primary still runs
 10 s after it.
 
+After a failover, smbd on the new primary resets the SMB client connections
+of the other controller as soon as it listens, so every client learns of the
+failover at once instead of at its next retransmission or keepalive probe.
+Each smbd process sends the daemon its client connections when it adds or
+drops one, and the daemon forgets them when cleanupd reports that the process
+exited. The primary sends the connections of all processes to the standby
+outside the copy. smbd resets a connection with a bare ACK that has wrong
+numbers. The client answers with an ACK that has the right numbers, and the
+kernel answers that ACK with a reset because it has no socket for the
+connection.
+
 ## Layout
 
 - `proto`: the messages of smbd and the daemon, and the epoch file.
