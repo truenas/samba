@@ -1522,6 +1522,136 @@ done:
 	return ret;
 }
 
+struct ri_smw_client {
+	struct smb2_tree *tree;
+	struct smb2_request *req;
+	struct smb2_handle h;
+	struct timeval start;
+	bool is_open;
+	unsigned opens;
+	double slowest;
+};
+
+static bool ri_smw_send(struct ri_smw_client *c, const char *fname)
+{
+	struct smb2_create cr = {
+		.in.desired_access = SEC_RIGHTS_FILE_ALL,
+		.in.file_attributes = FILE_ATTRIBUTE_NORMAL,
+		.in.share_access = NTCREATEX_SHARE_ACCESS_MASK,
+		.in.create_disposition = NTCREATEX_DISP_OPEN_IF,
+		.in.create_options = NTCREATEX_OPTIONS_DELETE_ON_CLOSE,
+		.in.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION,
+		.in.fname = fname,
+	};
+	struct smb2_close cl = {
+		.in.file.handle = c->h,
+	};
+
+	c->start = timeval_current();
+	c->req = c->is_open ? smb2_close_send(c->tree, &cl) :
+			      smb2_create_send(c->tree, &cr);
+	return c->req != NULL;
+}
+
+static NTSTATUS ri_smw_recv(struct ri_smw_client *c)
+{
+	struct smb2_request *req = c->req;
+	struct smb2_create cr = {};
+	struct smb2_close cl = {};
+	NTSTATUS status;
+
+	c->req = NULL;
+	c->slowest = MAX(c->slowest, timeval_elapsed(&c->start));
+	if (c->is_open) {
+		c->is_open = false;
+		status = smb2_close_recv(req, &cl);
+	} else {
+		status = smb2_create_recv(req, c->tree, &cr);
+		if (NT_STATUS_IS_OK(status)) {
+			c->is_open = true;
+			c->h = cr.out.file.handle;
+			c->opens++;
+		}
+	}
+	/* The other client can delete the file first. */
+	if (NT_STATUS_EQUAL(status, NT_STATUS_DELETE_PENDING) ||
+	    NT_STATUS_EQUAL(status, NT_STATUS_OBJECT_NAME_NOT_FOUND))
+	{
+		return NT_STATUS_OK;
+	}
+	return status;
+}
+
+/*
+ * Two clients open and delete the same file at the same time. Each client has
+ * its own smbd process, so one process often waits for the share mode lock
+ * that the other one holds. This wait reads the messages of the process in a
+ * nested event loop, and smbd must still answer each request.
+ */
+static bool test_ri_share_mode_wait(struct torture_context *tctx,
+				    struct smb2_tree *tree)
+{
+	const char *fname = RI_DIR "\\share_mode_wait.dat";
+	struct smbcli_options options = tree->session->transport->options;
+	struct ri_smw_client c[2] = {};
+	int secs = torture_setting_int(tctx, "ri_secs", 10);
+	int limit = torture_setting_int(tctx, "ri_limit", 5);
+	struct timeval start;
+	NTSTATUS status;
+	bool ret = true;
+	size_t i;
+
+	torture_assert(tctx, smb2_util_setup_dir(tctx, tree, RI_DIR), "setup");
+
+	options.client_guid = GUID_random();
+	c[0].tree = tree;
+	torture_assert_goto(tctx,
+			    torture_smb2_connection_ext(tctx, 0, &options,
+							&c[1].tree),
+			    ret, done, "connect 2");
+
+	start = timeval_current();
+	while (timeval_elapsed(&start) < secs) {
+		for (i = 0; i < ARRAY_SIZE(c); i++) {
+			if (c[i].req != NULL &&
+			    c[i].req->state <= SMB2_REQUEST_RECV)
+			{
+				torture_assert_goto(
+					tctx,
+					timeval_elapsed(&c[i].start) < limit,
+					ret, done,
+					talloc_asprintf(
+						tctx,
+						"client %zu: no reply to a "
+						"%s for %d s, after %.3f s "
+						"and %u + %u opens",
+						i,
+						c[i].is_open ? "CLOSE" :
+							       "CREATE",
+						limit,
+						timeval_elapsed(&start) - limit,
+						c[0].opens, c[1].opens));
+				continue;
+			}
+			if (c[i].req != NULL) {
+				status = ri_smw_recv(&c[i]);
+				torture_assert_ntstatus_ok_goto(
+					tctx, status, ret, done, "request");
+			}
+			torture_assert_goto(tctx, ri_smw_send(&c[i], fname),
+					    ret, done, "send");
+		}
+		torture_ros_poll(tctx);
+	}
+
+done:
+	torture_comment(tctx, "%u + %u opens, slowest reply %.3f s and %.3f s\n",
+			c[0].opens, c[1].opens, c[0].slowest, c[1].slowest);
+	/* smbd closes the handles when the connections end. */
+	TALLOC_FREE(c[1].tree);
+	return ret;
+}
+
 struct torture_suite *torture_smb2_ros_inline_init(TALLOC_CTX *ctx)
 {
 	struct torture_suite *suite = torture_suite_create(ctx, "ros-inline");
@@ -1556,6 +1686,8 @@ struct torture_suite *torture_smb2_ros_inline_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "user-share", test_ri_user_share);
 	torture_suite_add_1smb2_test(suite, "mixed-seal", test_ri_mixed_seal);
 	torture_suite_add_1smb2_test(suite, "ack-notify", test_ri_ack_notify);
+	torture_suite_add_1smb2_test(suite, "share-mode-wait",
+				     test_ri_share_mode_wait);
 	suite->description = talloc_strdup(
 		suite, "SMB2 checks for the inline reactor runs and FLUSH");
 	return suite;

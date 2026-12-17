@@ -1400,8 +1400,9 @@ done:
 	return ret;
 }
 
-static bool test_compound_create_write_close(struct torture_context *tctx,
-					     struct smb2_tree *tree)
+static bool test_compound_create_write_close_int(struct torture_context *tctx,
+						 struct smb2_tree *tree,
+						 uint32_t write_flags)
 {
 	struct smb2_handle handle = { .data = { UINT64_MAX, UINT64_MAX } };
 	struct smb2_create create;
@@ -1442,6 +1443,8 @@ static bool test_compound_create_write_close(struct torture_context *tctx,
 	write.in.file.handle = handle;
 	write.in.offset = 0;
 	write.in.data = data_blob_talloc(tctx, NULL, 1024);
+	/* The high half of unknown2 holds the flags. */
+	write.in.unknown2 = (uint64_t)write_flags << 32;
 
 	req[1] = smb2_write_send(tree, &write);
 
@@ -1469,6 +1472,24 @@ static bool test_compound_create_write_close(struct torture_context *tctx,
 	ret = true;
 done:
 	return ret;
+}
+
+static bool test_compound_create_write_close(struct torture_context *tctx,
+					     struct smb2_tree *tree)
+{
+	return test_compound_create_write_close_int(tctx, tree, 0);
+}
+
+/*
+ * TrueNAS: smbd runs a WRITE synchronously unless it is the last request of a
+ * compound, so this WRITE waits for its fsync in smb_vfs_fsync_sync().
+ */
+static bool test_compound_create_write_through_close(
+	struct torture_context *tctx,
+	struct smb2_tree *tree)
+{
+	return test_compound_create_write_close_int(
+		tctx, tree, SMB2_WRITEFLAG_WRITE_THROUGH);
 }
 
 static bool test_compound_unrelated1(struct torture_context *tctx,
@@ -3500,6 +3521,8 @@ struct torture_suite *torture_smb2_compound_init(TALLOC_CTX *ctx)
 	torture_suite_add_1smb2_test(suite, "compound-padding", test_compound_padding);
 	torture_suite_add_1smb2_test(suite, "create-write-close",
 				     test_compound_create_write_close);
+	torture_suite_add_1smb2_test(suite, "create-write-through-close",
+				     test_compound_create_write_through_close);
 
 	suite->description = talloc_strdup(suite, "SMB2-COMPOUND tests");
 

@@ -144,6 +144,15 @@ static void default_durable_disconnect_fn(struct share_mode_lock *lck,
 	struct files_struct *fsp = state->fsp;
 	bool ok;
 
+	if (fsp_read_break_waits(fsp)) {
+		/*
+		 * TrueNAS: the client does not get this break, so it can keep
+		 * old data in its cache.
+		 */
+		state->status = NT_STATUS_NOT_SUPPORTED;
+		return;
+	}
+
 	ok = mark_share_mode_disconnected(lck, fsp);
 	if (!ok) {
 		state->status = NT_STATUS_UNSUCCESSFUL;
@@ -207,6 +216,16 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
 		return NT_STATUS_NOT_SUPPORTED;
 	}
 
+	if (fsp_lease_loses_read(fsp)) {
+		/*
+		 * TrueNAS: the client can have missed the break and can have
+		 * old data in its cache. MS-SMB2 3.3.7.1 closes an open during
+		 * any break, but smbd keeps it during the other breaks because
+		 * the client can have cached writes.
+		 */
+		return NT_STATUS_NOT_SUPPORTED;
+	}
+
 	if (fsp->current_lock_count != 0 &&
 	    (fsp_lease_type(fsp) & SMB2_LEASE_WRITE) == 0)
 	{
@@ -232,6 +251,16 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
 		return NT_STATUS_NOT_SUPPORTED;
 	}
 
+	/*
+	 * TrueNAS: a reconnect fails if the file changed after this stat. A
+	 * stat after the unlock could include a change whose break came too
+	 * late for default_durable_disconnect_fn().
+	 */
+	status = vfs_stat_fsp(fsp);
+	if (!NT_STATUS_IS_OK(status)) {
+		return status;
+	}
+
 	state = (struct durable_disconnect_state) {
 		.fsp = fsp,
 	};
@@ -244,15 +273,13 @@ NTSTATUS vfs_default_durable_disconnect(struct files_struct *fsp,
 			fsp_str_dbg(fsp), nt_errstr(status));
 		return status;
 	}
+	if (NT_STATUS_EQUAL(state.status, NT_STATUS_NOT_SUPPORTED)) {
+		return state.status;
+	}
 	if (!NT_STATUS_IS_OK(state.status)) {
 		DBG_ERR("default_durable_disconnect_fn [%s] failed: %s\n",
 			fsp_str_dbg(fsp), nt_errstr(state.status));
 		return state.status;
-	}
-
-	status = vfs_stat_fsp(fsp);
-	if (!NT_STATUS_IS_OK(status)) {
-		return status;
 	}
 
 	ZERO_STRUCT(cookie);
@@ -617,6 +644,7 @@ static void vfs_default_durable_reconnect_fn(struct share_mode_lock *lck,
 	if (fsp->oplock_type == LEASE_OPLOCK) {
 		uint32_t current_state;
 		uint16_t lease_version, epoch;
+		bool breaking;
 
 		/*
 		 * Ensure the existing client guid matches the
@@ -633,7 +661,7 @@ static void vfs_default_durable_reconnect_fn(struct share_mode_lock *lck,
 			&e.lease_key,
 			&fsp->file_id,
 			&current_state, /* current_state */
-			NULL, /* breaking */
+			&breaking,
 			NULL, /* breaking_to_requested */
 			NULL, /* breaking_to_required */
 			&lease_version, /* lease_version */
@@ -651,6 +679,27 @@ static void vfs_default_durable_reconnect_fn(struct share_mode_lock *lck,
 		if (fsp->lease == NULL) {
 			state->status = NT_STATUS_NO_MEMORY;
 			goto fail;
+		}
+
+		if (breaking && !(fsp->lease->lease.lease_flags &
+				  SMB2_LEASE_FLAG_BREAK_IN_PROGRESS)) {
+			/*
+			 * TrueNAS: the break went to the old connection and
+			 * the file did not change, so end the break here. The
+			 * next conflict then breaks the lease again.
+			 */
+			state->status = leases_db_set(
+				&e.client_guid,
+				&e.lease_key,
+				current_state,
+				false, /* breaking */
+				SMB2_LEASE_NONE, /* breaking_to_requested */
+				SMB2_LEASE_NONE, /* breaking_to_required */
+				lease_version,
+				epoch);
+			if (!NT_STATUS_IS_OK(state->status)) {
+				goto fail;
+			}
 		}
 	}
 

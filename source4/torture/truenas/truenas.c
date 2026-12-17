@@ -3175,6 +3175,9 @@ NTSTATUS torture_truenas_init(TALLOC_CTX *ctx)
 	/* durable handle subtests (truenas_durable.c) */
 	torture_truenas_durable_suite(suite);
 
+	/* durable reconnect subtests (truenas_reconnect.c) */
+	torture_truenas_reconnect_suite(suite);
+
 	/* Kerberos session subtests (truenas_session.c) */
 	torture_truenas_session_suite(suite);
 	/* MS-FSA tests of the Microsoft File Server suite (truenas_msfsa.c) */
