@@ -8,6 +8,7 @@ import os
 import tarfile
 import sys
 import time
+import traceback
 import random
 from optparse import OptionParser
 import smtplib
@@ -1353,6 +1354,18 @@ def rmdir_force(dirname, re_raise=True):
         return False
     return True
 
+def rmdir_force_retry(dirname, re_raise=True, retries=5):
+    '''remove a task tree, processes of a selftest environment
+       (e.g. smbd) may still be running and writing into it'''
+    for i in range(retries):
+        if rmdir_force(dirname, re_raise=False):
+            return True
+        do_print("Killing processes below %s, waiting and retry (%u of %u)" % (
+                 dirname, i + 1, retries))
+        run_cmd("killbysubdir %s > /dev/null 2>&1" % dirname, checkfail=False)
+        time.sleep(2)
+    return rmdir_force(dirname, re_raise=re_raise)
+
 class builder(object):
     '''handle build of one directory'''
 
@@ -1431,8 +1444,8 @@ class builder(object):
             consumer.producer = None
             consumer.mark_failed(status="skipped")
         if not options.nocleanup:
-            rmdir_force(self.builder_dir, re_raise=False)
-            rmdir_force(self.prefix, re_raise=False)
+            rmdir_force_retry(self.builder_dir, re_raise=False)
+            rmdir_force_retry(self.prefix, re_raise=False)
         if self.producer is not None:
             # keep the tree of the producer for --resume
             self.producer.keep_tree = True
@@ -1462,8 +1475,9 @@ class builder(object):
                             self.attempt, " (resumed)" if options.resume else ""))
                     f.flush()
             self.write_status("running")
-            rmdir_force(self.builder_dir)
-            rmdir_force(self.prefix)
+            # the task can't run in a tree that is still in use
+            rmdir_force_retry(self.builder_dir)
+            rmdir_force_retry(self.prefix)
             if self.producer is not None:
                 run_cmd("mkdir %s" % (self.builder_dir), dir=test_master, show=True)
             elif not self.git_clone_required:
@@ -1478,8 +1492,10 @@ class builder(object):
                 self.write_status("ok")
             if not options.nocleanup and not self.keep_tree and len(self.consumers) == 0:
                 do_print('%s: Cleaning up' % self.name)
-                rmdir_force(self.builder_dir)
-                rmdir_force(self.prefix)
+                # the task passed, a leftover tree only costs disk space,
+                # it must not abort the whole autobuild
+                rmdir_force_retry(self.builder_dir, re_raise=False)
+                rmdir_force_retry(self.prefix, re_raise=False)
             for consumer in self.consumers:
                 if consumer.next != 0:
                     continue
@@ -1624,6 +1640,15 @@ class buildlist(object):
                          b.name, b.builder_dir))
                 b.next = 0
                 b.done = False
+
+            todo = [b for b in self.tlist if not b.done]
+            if len(todo) == 1:
+                # Like a run of a single task (e.g. in gitlab),
+                # don't sleep randomly before starting it.
+                b = todo[0]
+                b.sequence = [("random-sleep", "sleep 1") + s[2:]
+                              if s[0] == "random-sleep" else s
+                              for s in b.sequence]
 
     def kill_kids(self):
         if self.tail_proc is not None:
@@ -1800,10 +1825,55 @@ def daemonize(logfile):
     os.dup2(0, 2)
 
 
+def get_proc_start_time(pid):
+    '''the start time of pid in seconds since the epoch, None if unknown'''
+    try:
+        with open("/proc/%u/stat" % pid, mode='rb') as f:
+            stat = f.read()
+        with open("/proc/stat", mode='rb') as f:
+            btime = [int(l.split()[1]) for l in f if l.startswith(b"btime ")][0]
+    except (OSError, IndexError, ValueError):
+        return None
+    # The 2nd field (comm) is in parentheses and may contain spaces,
+    # the fields after it start with the 3rd field (state).
+    fields = stat[stat.rfind(b')') + 1:].split()
+    try:
+        # The 22nd field is the start time in clock ticks after boot.
+        ticks = int(fields[22 - 3])
+    except (IndexError, ValueError):
+        return None
+    return btime + ticks / os.sysconf('SC_CLK_TCK')
+
+
 def write_pidfile(fname):
     '''write a pid file, cleanup on exit'''
     with open(fname, mode='w') as f:
         f.write("%u\n" % os.getpid())
+
+
+def check_pidfile(fname):
+    '''refuse to run if the autobuild of fname is still running'''
+    try:
+        with open(fname, mode='r') as f:
+            pid = int(f.read().strip())
+            mtime = os.fstat(f.fileno()).st_mtime
+    except (FileNotFoundError, ValueError):
+        return
+    start_time = get_proc_start_time(pid)
+    if start_time is None:
+        # The autobuild was killed before it removed its pid file
+        # and the pid is gone (or we have no /proc).
+        return
+    # The autobuild started before it wrote its pid file, a process
+    # that reused the pid of a killed autobuild started after it.
+    # btime has only a precision of seconds.
+    if start_time > mtime + 1:
+        return
+    # Another autobuild would truncate the <task>.stdout/stderr files
+    # of this one, overwrite logs.tar.gz and remove the logs and the
+    # pid file at the end. With --resume both would use the same
+    # testbase.
+    raise Exception("autobuild pid %u (%s) is still running" % (pid, fname))
 
 
 def rebase_tree(rebase_url, rebase_branch="master"):
@@ -2022,6 +2092,9 @@ The top commit for the tree that was built was:
 # get the top commit message, for emails
 top_commit_msg = run_cmd("git log -1", dir=gitroot, output=True)
 
+check_pidfile(gitroot + "/autobuild.pid")
+check_pidfile(testbase + "/autobuild.pid")
+
 try:
     if options.skip_dependencies or options.resume:
         run_cmd("stat %s" % testbase, dir=testbase, output=True)
@@ -2037,6 +2110,7 @@ if options.daemon:
     daemonize(logfile)
 
 write_pidfile(gitroot + "/autobuild.pid")
+write_pidfile(testbase + "/autobuild.pid")
 
 start_time = time.time()
 
@@ -2080,9 +2154,28 @@ while True:
         blist = buildlist(args, options.rebase, rebase_branch=options.branch)
         if options.tail:
             blist.start_tail()
+    except Exception:
+        cleanup()
+        raise
+
+    try:
         (status, failed_task, failed_stage, failed_tag, errstr) = blist.run()
-        if status != 0 or errstr != "retry":
-            break
+    except Exception:
+        # A bug in autobuild itself or a problem on the host,
+        # report it like a failing task: the logs are collected,
+        # an email is sent and with --keep-going the testbase
+        # is kept for --resume.
+        errstr = "autobuild failed with an exception:\n%s" % (
+                 traceback.format_exc())
+        do_print(errstr)
+        blist.kill_kids()
+        (status, failed_task, failed_stage, failed_tag) = (
+                -1, 'autobuild', 'autobuild', 'autobuild')
+        break
+
+    if status != 0 or errstr != "retry":
+        break
+    try:
         cleanup(do_raise=True)
     except Exception:
         cleanup()
