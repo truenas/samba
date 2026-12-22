@@ -232,16 +232,21 @@ static bool tn_connect_posix(struct torture_context *tctx,
 	return true;
 }
 
-/* An open with a POSIX create context */
+/*
+ * An open with a POSIX create context. An open of an existing file asks
+ * only for the access that the test needs, because a file whose ACL comes
+ * from its mode does not give all rights.
+ */
 static NTSTATUS tn_posix_open(struct smb2_tree *tree,
 			      const char *name,
+			      uint32_t access,
 			      uint32_t disposition,
 			      uint32_t options,
 			      struct smb2_handle *h)
 {
 	struct smb2_create_blobs *crb = NULL;
 	struct smb2_create c = {
-		.in.desired_access = SEC_RIGHTS_FILE_ALL,
+		.in.desired_access = access,
 		.in.share_access = NTCREATEX_SHARE_ACCESS_MASK,
 		.in.create_disposition = disposition,
 		.in.create_options = options,
@@ -268,7 +273,7 @@ static void tn_posix_unlink(struct smb2_tree *tree, const char *name)
 	struct smb2_handle h = {{0}};
 	NTSTATUS status;
 
-	status = tn_posix_open(tree, name, NTCREATEX_DISP_OPEN,
+	status = tn_posix_open(tree, name, SEC_STD_DELETE, NTCREATEX_DISP_OPEN,
 			       NTCREATEX_OPTIONS_DELETE_ON_CLOSE, &h);
 	if (NT_STATUS_IS_OK(status)) {
 		smb2_util_close(tree, h);
@@ -303,8 +308,8 @@ static bool test_truenas_names_posix_colon_rename_target(
 	tn_posix_unlink(tree, TN_POSIX_DST);
 	tn_posix_unlink(tree, TN_POSIX_SRC);
 
-	status = tn_posix_open(tree, TN_POSIX_SRC, NTCREATEX_DISP_CREATE, 0,
-			       &h);
+	status = tn_posix_open(tree, TN_POSIX_SRC, SEC_RIGHTS_FILE_ALL,
+			       NTCREATEX_DISP_CREATE, 0, &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"create of " TN_POSIX_SRC);
 	status = tn_rename(tree, h, TN_POSIX_DST, false);
@@ -313,8 +318,8 @@ static bool test_truenas_names_posix_colon_rename_target(
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"rename to " TN_POSIX_DST);
 
-	status = tn_posix_open(tree, TN_POSIX_SRC, NTCREATEX_DISP_CREATE, 0,
-			       &h);
+	status = tn_posix_open(tree, TN_POSIX_SRC, SEC_RIGHTS_FILE_ALL,
+			       NTCREATEX_DISP_CREATE, 0, &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"second create of " TN_POSIX_SRC);
 	status = tn_rename(tree, h, TN_POSIX_DST, false);
@@ -327,14 +332,14 @@ static bool test_truenas_names_posix_colon_rename_target(
 	smb2_util_close(tree, h);
 	ZERO_STRUCT(h);
 
-	status = tn_posix_open(tree, TN_POSIX_DST, NTCREATEX_DISP_OPEN, 0,
-			       &h);
+	status = tn_posix_open(tree, TN_POSIX_DST, SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OPEN, 0, &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"open of " TN_POSIX_DST);
 	smb2_util_close(tree, h);
 	ZERO_STRUCT(h);
-	status = tn_posix_open(tree, TN_POSIX_SRC, NTCREATEX_DISP_OPEN, 0,
-			       &h);
+	status = tn_posix_open(tree, TN_POSIX_SRC, SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OPEN, 0, &h);
 	torture_assert_ntstatus_equal_goto(tctx, status,
 		NT_STATUS_OBJECT_NAME_NOT_FOUND, ret, done,
 		"open of " TN_POSIX_SRC " after the renames");
@@ -408,7 +413,8 @@ static bool test_truenas_names_posix_alt_name(struct torture_context *tctx)
 	}
 
 	status = tn_posix_open(tree, TN_P83_DIR "/" TN_P83_LONG,
-			       NTCREATEX_DISP_OPEN, 0, &h);
+			       SEC_FILE_READ_ATTRIBUTE, NTCREATEX_DISP_OPEN, 0,
+			       &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"POSIX open of " TN_P83_LONG);
 	finfo.alt_name_info.in.file.handle = h;
@@ -447,15 +453,16 @@ static bool test_truenas_names_posix_short_name_create(
 	sname = talloc_asprintf(tctx, "%s/%s", TN_P83_DIR, alt);
 	torture_assert_goto(tctx, sname != NULL, ret, done, "talloc");
 
-	status = tn_posix_open(tree, sname, NTCREATEX_DISP_OVERWRITE_IF, 0,
-			       &h);
+	status = tn_posix_open(tree, sname, SEC_RIGHTS_FILE_ALL,
+			       NTCREATEX_DISP_OVERWRITE_IF, 0, &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 		talloc_asprintf(tctx, "POSIX create of %s", sname));
 	smb2_util_close(tree, h);
 	ZERO_STRUCT(h);
 
 	status = tn_posix_open(tree, TN_P83_DIR "/" TN_P83_LONG,
-			       NTCREATEX_DISP_OPEN, 0, &h);
+			       SEC_FILE_READ_ATTRIBUTE, NTCREATEX_DISP_OPEN, 0,
+			       &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"POSIX open of " TN_P83_LONG);
 	finfo.standard_info.in.file.handle = h;
@@ -468,7 +475,8 @@ static bool test_truenas_names_posix_short_name_create(
 	smb2_util_close(tree, h);
 	ZERO_STRUCT(h);
 
-	status = tn_posix_open(tree, sname, NTCREATEX_DISP_OPEN, 0, &h);
+	status = tn_posix_open(tree, sname, SEC_FILE_READ_ATTRIBUTE,
+			       NTCREATEX_DISP_OPEN, 0, &h);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 		talloc_asprintf(tctx, "POSIX open of %s", sname));
 done:
@@ -505,8 +513,9 @@ static bool test_truenas_names_posix_short_name_search(
 	}
 
 	/* Only "mangled names = yes" fills the 8.3 names of a listing */
-	status = tn_posix_open(tree, TN_P83_DIR, NTCREATEX_DISP_OPEN,
-			       NTCREATEX_OPTIONS_DIRECTORY, &dh);
+	status = tn_posix_open(tree, TN_P83_DIR, SEC_DIR_LIST,
+			       NTCREATEX_DISP_OPEN, NTCREATEX_OPTIONS_DIRECTORY,
+			       &dh);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"POSIX open of " TN_P83_DIR);
 	f.in.file.handle = dh;
@@ -534,8 +543,9 @@ static bool test_truenas_names_posix_short_name_search(
 	ZERO_STRUCT(dh);
 
 	/* A new handle, because a search keeps its first pattern */
-	status = tn_posix_open(tree, TN_P83_DIR, NTCREATEX_DISP_OPEN,
-			       NTCREATEX_OPTIONS_DIRECTORY, &dh);
+	status = tn_posix_open(tree, TN_P83_DIR, SEC_DIR_LIST,
+			       NTCREATEX_DISP_OPEN, NTCREATEX_OPTIONS_DIRECTORY,
+			       &dh);
 	torture_assert_ntstatus_ok_goto(tctx, status, ret, done,
 					"second POSIX open of " TN_P83_DIR);
 	f.in.file.handle = dh;
