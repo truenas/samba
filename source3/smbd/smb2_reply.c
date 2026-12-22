@@ -888,6 +888,14 @@ NTSTATUS unlink_internals(connection_struct *conn,
 		return NT_STATUS_MEDIA_WRITE_PROTECTED;
 	}
 
+	if (smb_fname->fsp == NULL) {
+		/*
+		 * The name lookup found no file. A file with the name can
+		 * exist by now, but this unlink does not delete it.
+		 */
+		return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+
 	ret = vfs_stat(conn, smb_fname);
 	if (ret != 0) {
 		return map_nt_error_from_unix(errno);

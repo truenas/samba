@@ -1026,10 +1026,15 @@ static int smb_vfs_openat_ci(TALLOC_CTX *mem_ctx,
 	fd = SMB_VFS_OPENAT(conn, dirfsp, smb_fname_rel, fsp, how);
 	/*
 	 * A positive result or ENOENT on case insensitive filesystem is
-	 * authoritative.
+	 * authoritative, except for SMB1. SMB1 clients use 8.3 names, which
+	 * only the lookup below finds. With "mangled names = no" that lookup
+	 * compares a name with the first 12 characters of each file name and
+	 * can find another file.
 	 */
 	if ((fd >= 0) || case_sensitive ||
-	    (conn->internal_tcon_flags & TCON_FLAG_CASE_INSENSTIVE_FS)) {
+	    ((conn->internal_tcon_flags & TCON_FLAG_CASE_INSENSTIVE_FS) &&
+	     (conn_using_smb2(conn->sconn) ||
+	      (lp_mangled_names(conn->params) == MANGLED_NAMES_NO)))) {
 		return fd;
 	}
 	if (errno != ENOENT) {

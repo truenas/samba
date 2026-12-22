@@ -15,6 +15,11 @@
 #     alternate data stream (truenas_streams_xattr) over SMB
 #   * run the `truenas` smbtorture suite (rename, streams cap/offset,
 #     shadow_copy browse/readonly/listdir) against the share
+#   * names that clients send (truenas.names): a rename to a stream name,
+#     a POSIX rename to a name that starts with ':', 8.3 names for POSIX
+#     clients, a name of 8.3 form on a share without 8.3 names, an SMB2
+#     open by an 8.3 name of another smbd process, and SMB1 deletes and
+#     opens by 8.3 name while a reload turns SMB1 on
 #   * verify per-user ZFS dataset auto-creation (zfs_core:zfs_auto_create),
 #     including on-disk ownership
 #   * verify that zfs_core creates no dataset and refuses the connection
@@ -264,6 +269,17 @@ cat > /etc/smb4.conf <<CONF
     read only = no
     vfs objects = truenas_streams_xattr zfs_core
     streams_xattr:xattr_compat = yes
+
+[ztest_nomangle]
+    # [ztest] without 8.3 names, as middleware writes it for Apple-style
+    # character encoding, for truenas.names.
+    copy = ztest
+    mangled names = no
+
+[ztest_cs]
+    # [ztest] with case sensitive names, for truenas.names.
+    copy = ztest
+    case sensitive = yes
 
 [zauto]
     # zfs_core auto-creates the per-user %U dataset via libzfs on connect.
@@ -748,6 +764,70 @@ if tn_torture //127.0.0.1/ztest -U 'smbtest%testpass123' \
 else
   echo "ERROR: truenas.rename or truenas.streams FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
 fi
+# A rename of an open of a file or a directory to a stream name.
+if tn_torture //127.0.0.1/ztest -U 'smbtest%testpass123' \
+     truenas.names.stream_rename_target; then
+  echo "truenas.names.stream_rename_target PASSED"
+else
+  echo "ERROR: truenas.names.stream_rename_target FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# A name of 8.3 form on a share without 8.3 names.
+if tn_torture //127.0.0.1/ztest_nomangle -U 'smbtest%testpass123' \
+     truenas.names.nomangle_short_form_open; then
+  echo "truenas.names.nomangle_short_form_open PASSED"
+else
+  echo "ERROR: truenas.names.nomangle_short_form_open FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# An SMB2 open by an 8.3 name that another smbd process gave out. A search
+# of the directory for the name reads the whole directory for each open.
+if tn_torture //127.0.0.1/ztest -U 'smbtest%testpass123' \
+     truenas.names.short_name_no_search; then
+  echo "truenas.names.short_name_no_search PASSED"
+else
+  echo "ERROR: truenas.names.short_name_no_search FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# The SMB1 tests need SMB1 on. TrueNAS turns it on with "server min
+# protocol = NT1" and a reload. smbd reloads after smbcontrol returns, so
+# wait until an SMB1 connection works. Then turn SMB1 off again.
+SMBCONTROL="$(command -v smbcontrol || echo /usr/bin/smbcontrol)"
+SMBCLIENT="$(command -v smbclient || echo /usr/bin/smbclient)"
+sed -i '/^\[global\]$/a\    server min protocol = NT1' /etc/smb4.conf
+"$SMBCONTROL" smbd reload-config
+smb1_on=no
+for i in $(seq 1 50); do
+  if "$SMBCLIENT" //127.0.0.1/ztest -U 'smbtest%testpass123' \
+       --option=clientminprotocol=NT1 --option=clientmaxprotocol=NT1 \
+       -c 'ls' >/dev/null 2>&1; then
+    smb1_on=yes; break
+  fi
+  sleep 0.2
+done
+[ "$smb1_on" = yes ] || { echo "ERROR: SMB1 did not turn on"; exit 1; }
+# Deletes by 8.3 name on the case insensitive dataset. smbd crashed here.
+if tn_torture //127.0.0.1/ztest -U 'smbtest%testpass123' \
+     --option=clientminprotocol=NT1 truenas.names.smb1_short_name_delete; then
+  echo "truenas.names.smb1_short_name_delete PASSED"
+else
+  echo "ERROR: truenas.names.smb1_short_name_delete FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# The same where smbd does not look up 8.3 names. smbd crashed here too.
+if tn_torture //127.0.0.1/ztest_cs -U 'smbtest%testpass123' \
+     --option=clientminprotocol=NT1 \
+     truenas.names.smb1_short_name_delete_case_sensitive; then
+  echo "truenas.names.smb1_short_name_delete_case_sensitive PASSED"
+else
+  echo "ERROR: truenas.names.smb1_short_name_delete_case_sensitive FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# An SMB1 open of a name of 8.3 form on a share without 8.3 names.
+if tn_torture //127.0.0.1/ztest_nomangle -U 'smbtest%testpass123' \
+     --option=clientminprotocol=NT1 \
+     truenas.names.smb1_nomangle_short_form_open; then
+  echo "truenas.names.smb1_nomangle_short_form_open PASSED"
+else
+  echo "ERROR: truenas.names.smb1_nomangle_short_form_open FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+sed -i '/^    server min protocol = NT1$/d' /etc/smb4.conf
+"$SMBCONTROL" smbd reload-config
 # truenas.fruit runs where vfs_fruit is.
 if tn_torture //127.0.0.1/zfruit -U 'smbtest%testpass123' truenas.fruit; then
   echo "truenas.fruit suite PASSED"
@@ -1214,6 +1294,21 @@ if tn_torture //127.0.0.1/zposix -U 'smbtest%testpass123' \
   echo "truenas.posix suite PASSED"
 else
   echo "ERROR: truenas.posix suite FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# A POSIX rename to a name in the share root that starts with ':'.
+if tn_torture //127.0.0.1/zposix -U 'smbtest%testpass123' \
+     truenas.names.posix_colon_rename_target; then
+  echo "truenas.names.posix_colon_rename_target PASSED"
+else
+  echo "ERROR: truenas.names.posix_colon_rename_target FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+# A POSIX name has no 8.3 name. A POSIX create overwrote another file here.
+if tn_torture //127.0.0.1/zposix -U 'smbtest%testpass123' \
+     truenas.names.posix_alt_name truenas.names.posix_short_name_create \
+     truenas.names.posix_short_name_search; then
+  echo "truenas.names 8.3 name tests for POSIX clients PASSED"
+else
+  echo "ERROR: truenas.names 8.3 name tests for POSIX clients FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
 fi
 
 echo "=========================================="
