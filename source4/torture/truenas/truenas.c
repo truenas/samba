@@ -3186,6 +3186,9 @@ NTSTATUS torture_truenas_init(TALLOC_CTX *ctx)
 	/* SMB3 POSIX extensions subtests (truenas_posix.c) */
 	torture_truenas_posix_suite(suite);
 
+	/* names that clients send to smbd (truenas_names.c) */
+	torture_truenas_names_suite(suite);
+
 	suite->description = talloc_strdup(suite,
 		"TrueNAS VFS stack tests (zfs_core, truenas_streams_xattr, "
 		"shadow_copy_zfs, ixnas, truenas_audit)");
