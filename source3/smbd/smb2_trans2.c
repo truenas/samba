@@ -1804,14 +1804,16 @@ NTSTATUS smbd_dirptr_lanman2_entry(TALLOC_CTX *ctx,
 	bool marshall_with_83_names;
 
 	mangled_names = lp_mangled_names(conn->params);
+	if (dirfsp->fsp_name->flags & SMB_FILENAME_POSIX_PATH) {
+		/* A POSIX name has no 8.3 name */
+		mangled_names = MANGLED_NAMES_NO;
+		state.posix_paths = true;
+	}
 
 	if (mangled_names != MANGLED_NAMES_NO) {
 		state.check_mangled_names = true;
 	}
 	state.case_sensitive = dptr_case_sensitive(dirptr);
-	if (dirfsp->fsp_name->flags & SMB_FILENAME_POSIX_PATH) {
-		state.posix_paths = true;
-	}
 
 	p = strrchr_m(path_mask,'/');
 	if(p != NULL) {
@@ -3352,6 +3354,15 @@ NTSTATUS smbd_do_qfilepathinfo(connection_struct *conn,
 		{
 			char mangled_name[13];
 			DBG_DEBUG("SMB_FILE_ALTERNATE_NAME_INFORMATION\n");
+			if (conn_using_smb2(conn->sconn) &&
+			    fsp->fsp_flags.posix_open)
+			{
+				/*
+				 * A POSIX name has no 8.3 name. MS-FSA
+				 * 2.1.5.12.4 then requires this status.
+				 */
+				return NT_STATUS_OBJECT_NAME_NOT_FOUND;
+			}
 			if (!name_to_8_3(base_name,mangled_name,
 						True,conn->params)) {
 				return NT_STATUS_NO_MEMORY;

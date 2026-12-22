@@ -560,12 +560,18 @@ done:
 static NTSTATUS filename_convert_normalize_new(
 	TALLOC_CTX *mem_ctx,
 	struct connection_struct *conn,
+	bool posix,
 	char *name_in,
 	char **_normalized)
 {
 	char *name = name_in;
 
 	*_normalized = NULL;
+
+	if (posix) {
+		/* A POSIX name is exact. It has no 8.3 name. */
+		return NT_STATUS_OK;
+	}
 
 	if (!conn->case_preserve ||
 	    (mangle_is_8_3(name, false,
@@ -930,6 +936,7 @@ filename_convert_dirfsp_nosymlink(TALLOC_CTX *mem_ctx,
 		status = filename_convert_normalize_new(
 			smb_fname_rel,
 			conn,
+			posix,
 			smb_fname_rel->base_name,
 			&normalized);
 		if (!NT_STATUS_IS_OK(status)) {
