@@ -6,7 +6,8 @@
 	<para>This allows to override the volume serial number
 	(a 32bit value) reported for a share.</para>
 	<para>The special value <emphasis>-1</emphasis> (default) stands for
-	a unique number that is calculated for each share.</para>
+	a number that is calculated from the file system ID, so shares on the
+	same file system report the same number.</para>
 </description>
 
 <value type="default">-1</value>
