@@ -352,6 +352,9 @@ void file_free(struct smb_request *req, files_struct *fsp);
 struct files_struct *file_fsp_get(struct smbd_smb2_request *smb2req,
 				  uint64_t persistent_id,
 				  uint64_t volatile_id);
+struct files_struct *file_fsp_get_session(struct smbd_smb2_request *smb2req,
+					  uint64_t persistent_id,
+					  uint64_t volatile_id);
 struct files_struct *file_fsp_smb2(struct smbd_smb2_request *smb2req,
 				   uint64_t persistent_id,
 				   uint64_t volatile_id);
@@ -1106,7 +1109,9 @@ NTSTATUS get_ea_names_from_fsp(TALLOC_CTX *mem_ctx,
 			size_t *pnum_names);
 NTSTATUS set_ea(connection_struct *conn, files_struct *fsp,
 		struct ea_list *ea_list);
-unsigned char *create_volume_objectid(connection_struct *conn, unsigned char objid[16]);
+uint64_t smbd_fsp_volume_id(struct files_struct *fsp);
+unsigned char *create_volume_objectid(struct files_struct *fsp,
+				      unsigned char objid[16]);
 NTSTATUS hardlink_internals(TALLOC_CTX *ctx,
 			    connection_struct *conn,
 			    struct smb_request *req,
