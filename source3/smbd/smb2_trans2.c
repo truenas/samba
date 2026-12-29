@@ -31,6 +31,7 @@
 #include "smbd/smbd.h"
 #include "smbd/globals.h"
 #include "../libcli/auth/libcli_auth.h"
+#include "lib/crypto/md4.h"
 #include "../librpc/gen_ndr/xattr.h"
 #include "../librpc/gen_ndr/ndr_security.h"
 #include "../librpc/gen_ndr/ndr_smb3posix.h"
@@ -53,9 +54,8 @@
 
 #define DIR_ENTRY_SAFETY_MARGIN 4096
 
-static uint32_t generate_volume_serial_number(
-				const struct loadparm_substitution *lp_sub,
-				int snum);
+static uint32_t generate_volume_serial_number(int snum,
+					      struct files_struct *fsp);
 
 /****************************************************************************
  Check if an open file handle is a symlink.
@@ -1917,12 +1917,67 @@ NTSTATUS smbd_dirptr_lanman2_entry(TALLOC_CTX *ctx,
 	return NT_STATUS_OK;
 }
 
-unsigned char *create_volume_objectid(connection_struct *conn, unsigned char objid[16])
+/*
+ * The fsid of a ZFS dataset stays the same over a reboot and a failover, a
+ * device number does not. A mount id is not used again in a boot, so it keys
+ * the cache.
+ */
+uint64_t smbd_fsp_volume_id(struct files_struct *fsp)
 {
-	const struct loadparm_substitution *lp_sub =
-		loadparm_s3_global_substitution();
+	static struct {
+		uint64_t mnt_id;
+		uint64_t fsid;
+	} cache[8];
+	static size_t next;
+	const SMB_STRUCT_STAT *st = NULL;
+	struct statfs sfs;
+	uint64_t fsid;
+	size_t i;
+	int fd;
+	int ret;
 
-	E_md4hash(lp_servicename(talloc_tos(), lp_sub, SNUM(conn)),objid);
+	if (fsp->base_fsp != NULL) {
+		fsp = fsp->base_fsp;
+	}
+	st = &fsp->fsp_name->st;
+
+	if (st->st_ex_mnt_id != 0) {
+		for (i = 0; i < ARRAY_SIZE(cache); i++) {
+			if (cache[i].mnt_id == st->st_ex_mnt_id) {
+				return cache[i].fsid;
+			}
+		}
+	}
+	fd = fsp_get_pathref_fd(fsp);
+	if (fd == AT_FDCWD) {
+		/* conn->cwd_fsp, for an SMB1 request without a handle */
+		ret = statfs(fsp->fsp_name->base_name, &sfs);
+	} else {
+		ret = fstatfs(fd, &sfs);
+	}
+	if (ret != 0) {
+		return st->st_ex_dev;
+	}
+	fsid = ((uint64_t)(uint32_t)sfs.f_fsid.__val[1] << 32) |
+	       (uint32_t)sfs.f_fsid.__val[0];
+	if (fsid == 0) {
+		return st->st_ex_dev;
+	}
+	if (st->st_ex_mnt_id != 0) {
+		cache[next].mnt_id = st->st_ex_mnt_id;
+		cache[next].fsid = fsid;
+		next = (next + 1) % ARRAY_SIZE(cache);
+	}
+	return fsid;
+}
+
+unsigned char *create_volume_objectid(struct files_struct *fsp,
+				      unsigned char objid[16])
+{
+	uint8_t volume_id[8];
+
+	SBVAL(volume_id, 0, smbd_fsp_volume_id(fsp));
+	mdfour(objid, volume_id, sizeof(volume_id));
 	return objid;
 }
 
@@ -2010,6 +2065,7 @@ NTSTATUS smbd_do_qfsinfo(struct smbXsrv_connection *xconn,
 	NTSTATUS status = NT_STATUS_OK;
 	uint64_t df_ret;
 	uint32_t serial;
+	struct files_struct *volume_fsp = (fsp != NULL) ? fsp : conn->cwd_fsp;
 
 	if (fname == NULL || fname->base_name == NULL) {
 		filename = ".";
@@ -2111,11 +2167,7 @@ NTSTATUS smbd_do_qfsinfo(struct smbXsrv_connection *xconn,
 
 		case SMB_INFO_VOLUME:
 			/* Return volume name */
-			/*
-			 * Add volume serial number - hash of a combination of
-			 * the called hostname and the service name.
-			 */
-			serial = generate_volume_serial_number(lp_sub, snum);
+			serial = generate_volume_serial_number(snum, volume_fsp);
 			SIVAL(pdata,0,serial);
 			/*
 			 * Win2k3 and previous mess this up by sending a name length
@@ -2185,11 +2237,7 @@ NTSTATUS smbd_do_qfsinfo(struct smbXsrv_connection *xconn,
 		case SMB_FS_VOLUME_INFORMATION:
 			put_long_date_full_timespec(TIMESTAMP_SET_NT_OR_BETTER,
 						    pdata, &st.st_ex_btime);
-			/*
-			 * Add volume serial number - hash of a combination of
-			 * the called hostname and the service name.
-			 */
-			serial = generate_volume_serial_number(lp_sub, snum);
+			serial = generate_volume_serial_number(snum, volume_fsp);
 			SIVAL(pdata,8,serial);
 
 			/* Max label len is 32 characters. */
@@ -2396,7 +2444,7 @@ NTSTATUS smbd_do_qfsinfo(struct smbXsrv_connection *xconn,
 		{
 			unsigned char objid[16];
 			struct smb_extended_info extended_info;
-			memcpy(pdata,create_volume_objectid(conn, objid),16);
+			memcpy(pdata,create_volume_objectid(volume_fsp, objid),16);
 			samba_extended_info_version (&extended_info);
 			SIVAL(pdata,16,extended_info.samba_magic);
 			SIVAL(pdata,20,extended_info.samba_version);
@@ -5172,12 +5220,14 @@ NTSTATUS smbd_do_setfilepathinfo(connection_struct *conn,
 	return NT_STATUS_OK;
 }
 
-static uint32_t generate_volume_serial_number(
-			const struct loadparm_substitution *lp_sub,
-			int snum)
+static uint32_t generate_volume_serial_number(int snum,
+					      struct files_struct *fsp)
 {
 	int serial = lp_volume_serial_number(snum);
-	return serial != -1 ? serial:
-		str_checksum(lp_servicename(talloc_tos(), lp_sub, snum)) ^
-		(str_checksum(get_local_machine_name())<<16);
+
+	if (serial != -1) {
+		return serial;
+	}
+
+	return (uint32_t)smbd_fsp_volume_id(fsp);
 }

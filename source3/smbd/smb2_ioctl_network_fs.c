@@ -196,6 +196,9 @@ static NTSTATUS fsctl_srv_copychunk_loop(struct tevent_req *req)
 		target_off = chunk->target_off;
 	}
 
+	contend_level2_oplocks_begin(state->dst_fsp, LEVEL2_CONTEND_WRITE);
+	contend_level2_oplocks_end(state->dst_fsp, LEVEL2_CONTEND_WRITE);
+
 	subreq = SMB_VFS_OFFLOAD_WRITE_SEND(state->dst_fsp->conn,
 					 state,
 					 state->ev,

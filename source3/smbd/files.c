@@ -2665,9 +2665,11 @@ void file_free(struct smb_request *req, files_struct *fsp)
 		 sconn->num_files);
 }
 
-struct files_struct *file_fsp_get(struct smbd_smb2_request *smb2req,
-				  uint64_t persistent_id,
-				  uint64_t volatile_id)
+static struct files_struct *file_fsp_get_internal(
+	struct smbd_smb2_request *smb2req,
+	uint64_t persistent_id,
+	uint64_t volatile_id,
+	bool same_tcon)
 {
 	struct smbXsrv_open *op;
 	NTSTATUS status;
@@ -2692,7 +2694,7 @@ struct files_struct *file_fsp_get(struct smbd_smb2_request *smb2req,
 		return NULL;
 	}
 
-	if (smb2req->tcon->compat != fsp->conn) {
+	if (same_tcon && (smb2req->tcon->compat != fsp->conn)) {
 		return NULL;
 	}
 
@@ -2711,6 +2713,27 @@ struct files_struct *file_fsp_get(struct smbd_smb2_request *smb2req,
 	fsp->fsp_name->st.cached_dos_attributes = FILE_ATTRIBUTE_INVALID;
 
 	return fsp;
+}
+
+struct files_struct *file_fsp_get(struct smbd_smb2_request *smb2req,
+				  uint64_t persistent_id,
+				  uint64_t volatile_id)
+{
+	return file_fsp_get_internal(smb2req,
+				     persistent_id,
+				     volatile_id,
+				     true);
+}
+
+/* The fsp can belong to another share of the session */
+struct files_struct *file_fsp_get_session(struct smbd_smb2_request *smb2req,
+					  uint64_t persistent_id,
+					  uint64_t volatile_id)
+{
+	return file_fsp_get_internal(smb2req,
+				     persistent_id,
+				     volatile_id,
+				     false);
 }
 
 struct files_struct *file_fsp_smb2(struct smbd_smb2_request *smb2req,

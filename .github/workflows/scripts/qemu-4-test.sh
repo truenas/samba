@@ -39,6 +39,7 @@
 #     settings that middleware writes for the default purpose
 #   * a curated set of upstream smb2.* protocol regression suites against a
 #     case-sensitive vanilla share
+#   * block cloning, also between two shares of one dataset
 #   * the vfs_io_uring read/write path, which is linked against the pinned
 #     upstream liburing (debian/build-liburing.sh) rather than Debian's
 #   * SMB auditing (truenas_audit): the truenas.audit suite, the syslog
@@ -151,6 +152,10 @@ chmod 0777 /tank/compat
 # for the truenas.fruit tests.
 zfs create -o casesensitivity=insensitive -o atime=off tank/fruit
 chmod 0777 /tank/fruit
+# Two shares in one dataset for the block cloning tests.
+zfs create -o casesensitivity=insensitive -o atime=off tank/clone
+mkdir /tank/clone/a /tank/clone/b
+chmod 0777 /tank/clone/a /tank/clone/b
 # Per-user recycle bin (vfs_truenas_recycle) validation datasets, one per ACL
 # flavour. The NFSv4 one is aclmode=restricted on purpose: that is the case
 # where a chmod of an inherited ACL fails EPERM, so recycle must set the bin
@@ -510,6 +515,21 @@ cat > /etc/smb4.conf <<CONF
     fruit:metadata = stream
     fruit:resource = stream
 
+[zclone]
+    path = /tank/clone/a
+    read only = no
+    vfs objects = truenas_streams_xattr zfs_core
+    zfs_core:zfs_block_cloning = yes
+
+[zclone2]
+    # Other VFS modules than [zclone], for clones between the two shares.
+    path = /tank/clone/b
+    read only = no
+    vfs objects = fruit truenas_streams_xattr zfs_core
+    fruit:metadata = stream
+    fruit:resource = stream
+    zfs_core:zfs_block_cloning = yes
+
 [zrecp]
     # Per-user recycle bin on a POSIX-ACL dataset.
     path = /tank/recp
@@ -840,6 +860,19 @@ if tn_torture //127.0.0.1/ztest_compat -U 'smbtest%testpass123' \
   echo "truenas.streams (xattr_compat = yes) PASSED"
 else
   echo "ERROR: truenas.streams (xattr_compat = yes) FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
+fi
+if tn_torture //127.0.0.1/zclone -U 'smbtest%testpass123' \
+     --option='torture:share2=zclone2' smb2.getinfo.volume_identity \
+     smb2.ioctl.dup_extents_partial_cluster \
+     smb2.ioctl.dup_extents_partial_cluster_long_dest \
+     smb2.ioctl.dup_extents_len_beyond_src \
+     smb2.ioctl.dup_extents_across_shares \
+     smb2.ioctl.dup_extents_other_session \
+     smb2.ioctl.dup_extents_read_lease \
+     smb2.ioctl.copy_chunk_read_lease; then
+  echo "block cloning PASSED"
+else
+  echo "ERROR: block cloning FAILED"; tail -80 /var/log/samba4/smbd.log; exit 1
 fi
 
 echo "=========================================="

@@ -313,9 +313,23 @@ bool torture_smb2_tree_connect(struct torture_context *tctx,
 			       TALLOC_CTX *mem_ctx,
 			       struct smb2_tree **_tree)
 {
+	const char *share = torture_setting_string(tctx, "share", NULL);
+
+	return torture_smb2_tree_connect_share(tctx,
+					       session,
+					       mem_ctx,
+					       share,
+					       _tree);
+}
+
+bool torture_smb2_tree_connect_share(struct torture_context *tctx,
+				     struct smb2_session *session,
+				     TALLOC_CTX *mem_ctx,
+				     const char *share,
+				     struct smb2_tree **_tree)
+{
 	NTSTATUS status;
 	const char *host = torture_setting_string(tctx, "host", NULL);
-	const char *share = torture_setting_string(tctx, "share", NULL);
 	const char *unc;
 	struct smb2_tree *tree;
 	struct tevent_req *subreq;
