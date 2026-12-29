@@ -304,14 +304,11 @@ static bool zc_copy_file_range_impl(int fd_in,
 			return false;
 		}
 
-		/*
-		 * copy_file_range() may return 0 if the specified file offset
-		 * of fd_in is at or past the end of file. Receiving it while
-		 * copying is unexpected (possibly truncated file), but it's
-		 * unclear how this can happen. For this reason we'll
-		 * assert and hopefully get corefile for investigation
-		 */
-		SMB_ASSERT(rv != 0);
+		if (rv == 0) {
+			/* The source was truncated */
+			errno = EINVAL;
+			return false;
+		}
 		SMB_ASSERT(rv <= remaining);
 
 		nwritten += rv;
@@ -429,6 +426,14 @@ static struct tevent_req *zc_clone_offload_write_send(struct vfs_handle_struct *
 
 	if (!NT_STATUS_IS_OK(status)) {
 		tevent_req_nterror(req, status);
+		return tevent_req_post(req, ev);
+	}
+
+	if (fsp_is_alternate_stream(src_fsp) ||
+	    fsp_is_alternate_stream(dst_fsp))
+	{
+		/* Streams are xattrs */
+		tevent_req_nterror(req, NT_STATUS_NOT_SUPPORTED);
 		return tevent_req_post(req, ev);
 	}
 

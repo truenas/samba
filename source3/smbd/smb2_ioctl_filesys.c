@@ -43,6 +43,9 @@ static NTSTATUS fsctl_dup_extents_check_lengths(struct files_struct *src_fsp,
 						struct files_struct *dst_fsp,
 				struct fsctl_dup_extents_to_file *dup_extents)
 {
+	uint64_t cluster_size = lp_block_size(SNUM(src_fsp->conn));
+	uint64_t src_size;
+	bool partial_cluster = false;
 	NTSTATUS status;
 
 	if ((dup_extents->source_off + dup_extents->byte_count
@@ -62,15 +65,31 @@ static NTSTATUS fsctl_dup_extents_check_lengths(struct files_struct *src_fsp,
 	 * handler, as this needs to be rechecked after the src has potentially
 	 * been extended by a previous chunk in the compound copychunk req.
 	 */
-	if (src_fsp->fsp_name->st.st_ex_size
-			< dup_extents->source_off + dup_extents->byte_count) {
-		DEBUG(2, ("dup_extents req exceeds src size\n"));
-		return NT_STATUS_NOT_SUPPORTED;
+	src_size = src_fsp->fsp_name->st.st_ex_size;
+	if (src_size < dup_extents->source_off + dup_extents->byte_count) {
+		/* Clients round the end of a file up to a whole cluster */
+		if ((dup_extents->source_off >= src_size) ||
+		    (SMB_ROUNDUP(src_size, cluster_size) <
+		     dup_extents->source_off + dup_extents->byte_count))
+		{
+			DEBUG(2, ("dup_extents req exceeds src size\n"));
+			return NT_STATUS_NOT_SUPPORTED;
+		}
+		dup_extents->byte_count = src_size - dup_extents->source_off;
+		partial_cluster = true;
 	}
 
 	status = vfs_stat_fsp(dst_fsp);
 	if (!NT_STATUS_IS_OK(status)) {
 		return status;
+	}
+
+	if (partial_cluster &&
+	    (dst_fsp->fsp_name->st.st_ex_size
+			> dup_extents->target_off + dup_extents->byte_count)) {
+		/* ReFS zeros the rest of the cluster */
+		DEBUG(2, ("dup_extents req ends inside a target cluster\n"));
+		return NT_STATUS_NOT_SUPPORTED;
 	}
 
 	if (dst_fsp->fsp_name->st.st_ex_size
@@ -138,6 +157,7 @@ static NTSTATUS fsctl_dup_extents_check_sparse(struct files_struct *src_fsp,
 struct fsctl_dup_extents_state {
 	struct tevent_context *ev;
 	struct connection_struct *conn;
+	struct connection_struct *src_conn;
 	struct files_struct *dst_fsp;
 	struct fsctl_dup_extents_to_file dup_extents;
 };
@@ -194,7 +214,9 @@ static struct tevent_req *fsctl_dup_extents_send(TALLOC_CTX *mem_ctx,
 
 	src_fid_persistent = BVAL(state->dup_extents.source_fid, 0);
 	src_fid_volatile = BVAL(state->dup_extents.source_fid, 8);
-	src_fsp = file_fsp_get(smb2req, src_fid_persistent, src_fid_volatile);
+	src_fsp = file_fsp_get_session(smb2req,
+				       src_fid_persistent,
+				       src_fid_volatile);
 	if ((src_fsp == NULL)
 #if 0
 		      || (src_fsp->file_id.devid != dst_fsp->file_id.devid)) {
@@ -218,6 +240,18 @@ static struct tevent_req *fsctl_dup_extents_send(TALLOC_CTX *mem_ctx,
 		tevent_req_nterror(req, NT_STATUS_INVALID_HANDLE);
 		return tevent_req_post(req, ev);
 	}
+
+	if ((src_fsp->conn->fs_capabilities
+				& FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0) {
+		DBG_INFO("source share [%s] does not advertise block "
+			 "refcounting support\n",
+			 lp_servicename(talloc_tos(),
+					loadparm_s3_global_substitution(),
+					SNUM(src_fsp->conn)));
+		tevent_req_nterror(req, NT_STATUS_INVALID_PARAMETER);
+		return tevent_req_post(req, ev);
+	}
+	state->src_conn = src_fsp->conn;
 
 	status = fsctl_dup_extents_check_lengths(src_fsp, dst_fsp,
 						 &state->dup_extents);
@@ -268,11 +302,14 @@ static void fsctl_dup_extents_offload_read_done(struct tevent_req *subreq)
 	 * Note that both flags and xferlen are not used with copy-chunk.
 	 */
 
-	status = SMB_VFS_OFFLOAD_READ_RECV(subreq, state->dst_fsp->conn,
+	status = SMB_VFS_OFFLOAD_READ_RECV(subreq, state->src_conn,
 					   state, &flags, &xferlen, &token);
 	if (tevent_req_nterror(req, status)) {
 		return;
 	}
+
+	contend_level2_oplocks_begin(state->dst_fsp, LEVEL2_CONTEND_WRITE);
+	contend_level2_oplocks_end(state->dst_fsp, LEVEL2_CONTEND_WRITE);
 
 	/* tell the VFS to ignore locks across the clone, matching ReFS */
 	subreq = SMB_VFS_OFFLOAD_WRITE_SEND(state->dst_fsp->conn,

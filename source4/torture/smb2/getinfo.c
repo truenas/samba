@@ -928,6 +928,128 @@ done:
 	return ret;
 }
 
+struct volume_identity {
+	uint32_t serial;
+	bool has_object_id;
+	struct GUID object_id;
+	uint64_t qfid_volume_id;
+};
+
+static bool volume_identity_get(struct torture_context *tctx,
+				struct smb2_tree *tree,
+				struct volume_identity *vi)
+{
+	TALLOC_CTX *tmp_ctx = NULL;
+	struct smb2_create c = {
+		.in.desired_access = SEC_FILE_READ_ATTRIBUTE,
+		.in.share_access = NTCREATEX_SHARE_ACCESS_MASK,
+		.in.create_disposition = NTCREATEX_DISP_OPEN,
+		.in.create_options = NTCREATEX_OPTIONS_DIRECTORY,
+		.in.fname = "",
+		.in.query_on_disk_id = true,
+	};
+	union smb_fsinfo fs;
+	NTSTATUS status;
+	bool ok = true;
+
+	tmp_ctx = talloc_new(tctx);
+	torture_assert_not_null_goto(tctx, tmp_ctx, ok, done,
+				     "talloc_new\n");
+
+	status = smb2_create(tree, tmp_ctx, &c);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"open the share root\n");
+	vi->qfid_volume_id = BVAL(c.out.on_disk_id, 8);
+
+	ZERO_STRUCT(fs);
+	fs.generic.level = RAW_QFS_VOLUME_INFORMATION;
+	fs.generic.handle = c.out.file.handle;
+	status = smb2_getinfo_fs(tree, tmp_ctx, &fs);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"FileFsVolumeInformation\n");
+	vi->serial = fs.volume_info.out.serial_number;
+
+	ZERO_STRUCT(fs);
+	fs.generic.level = RAW_QFS_ATTRIBUTE_INFORMATION;
+	fs.generic.handle = c.out.file.handle;
+	status = smb2_getinfo_fs(tree, tmp_ctx, &fs);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"FileFsAttributeInformation\n");
+	vi->has_object_id =
+		(fs.attribute_info.out.fs_attr & FILE_SUPPORTS_OBJECT_IDS) != 0;
+
+	if (vi->has_object_id) {
+		ZERO_STRUCT(fs);
+		fs.generic.level = RAW_QFS_OBJECTID_INFORMATION;
+		fs.generic.handle = c.out.file.handle;
+		status = smb2_getinfo_fs(tree, tmp_ctx, &fs);
+		torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+						"FileFsObjectIdInformation\n");
+		vi->object_id = fs.objectid_information.out.guid;
+	}
+
+done:
+	if (!smb2_util_handle_empty(c.out.file.handle)) {
+		smb2_util_close(tree, c.out.file.handle);
+	}
+	TALLOC_FREE(tmp_ctx);
+	return ok;
+}
+
+/* torture:share2 is another share of the same file system */
+static bool torture_smb2_volume_identity(struct torture_context *tctx,
+					 struct smb2_tree *tree)
+{
+	const char *share2 = torture_setting_string(tctx, "share2", NULL);
+	struct smb2_tree *tree2 = NULL;
+	struct volume_identity v1 = { .serial = 0, };
+	struct volume_identity v2 = { .serial = 0, };
+	bool ok;
+
+	if (share2 != NULL) {
+		ok = torture_smb2_tree_connect_share(tctx, tree->session,
+						     tctx, share2, &tree2);
+	} else {
+		ok = torture_smb2_tree_connect(tctx, tree->session,
+					       tctx, &tree2);
+	}
+	torture_assert(tctx, ok, "second tree connect");
+
+	ok = volume_identity_get(tctx, tree, &v1);
+	if (ok) {
+		ok = volume_identity_get(tctx, tree2, &v2);
+	}
+	smb2_tdis(tree2);
+	if (!ok) {
+		return false;
+	}
+
+	torture_comment(tctx,
+			"serial 0x%08" PRIx32 ", object id %s, "
+			"QFid VolumeId 0x%016" PRIx64 "\n",
+			v1.serial,
+			v1.has_object_id ?
+			GUID_string(tctx, &v1.object_id) : "not supported",
+			v1.qfid_volume_id);
+
+	torture_assert_u64_equal(tctx, v2.serial, v1.serial,
+				 "volume serial number of the second tree");
+	torture_assert(tctx, v2.has_object_id == v1.has_object_id,
+		       "FILE_SUPPORTS_OBJECT_IDS of the second tree");
+	if (v1.has_object_id) {
+		torture_assert(tctx,
+			       GUID_equal(&v2.object_id, &v1.object_id),
+			       "volume object id of the second tree");
+	}
+	torture_assert_u64_equal(tctx, v2.qfid_volume_id, v1.qfid_volume_id,
+				 "QFid VolumeId of the second tree");
+	torture_assert_u64_equal(tctx,
+				 (uint32_t)v1.qfid_volume_id,
+				 v1.serial,
+				 "low 32 bits of the QFid VolumeId");
+	return true;
+}
+
 struct torture_suite *torture_smb2_getinfo_init(TALLOC_CTX *ctx)
 {
 	struct torture_suite *suite = torture_suite_create(
@@ -947,5 +1069,7 @@ struct torture_suite *torture_smb2_getinfo_init(TALLOC_CTX *ctx)
 				      torture_smb2_fileinfo_normalized);
 	torture_suite_add_1smb2_test(suite, "getinfo_access",
 				     torture_smb2_getfinfo_access);
+	torture_suite_add_1smb2_test(suite, "volume_identity",
+				     torture_smb2_volume_identity);
 	return suite;
 }

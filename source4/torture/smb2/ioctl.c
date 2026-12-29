@@ -31,6 +31,7 @@
 #include "libcli/resolve/resolve.h"
 #include "lib/param/param.h"
 #include "lib/util/tevent_ntstatus.h"
+#include "lease_break_handler.h"
 
 #define FNAME	"testfsctl.dat"
 #define FNAME2	"testfsctl2.dat"
@@ -215,6 +216,7 @@ static bool write_pattern(struct torture_context *torture,
 
 		len -= io_sz;
 		off += io_sz;
+		io_sz = MIN(io_sz, len);
 	}
 
 	talloc_free(buf);
@@ -7019,6 +7021,525 @@ static bool test_ioctl_dup_extents_dest_lck(struct torture_context *tctx,
 	return true;
 }
 
+static NTSTATUS test_dup_extents_req(struct smb2_tree *tree,
+				     TALLOC_CTX *mem_ctx,
+				     struct smb2_handle src_h,
+				     uint64_t src_off,
+				     struct smb2_handle dest_h,
+				     uint64_t dest_off,
+				     uint64_t len)
+{
+	struct fsctl_dup_extents_to_file dup_ext_buf = {
+		.source_off = src_off,
+		.target_off = dest_off,
+		.byte_count = len,
+	};
+	union smb_ioctl ioctl;
+	enum ndr_err_code ndr_ret;
+
+	smb2_push_handle(dup_ext_buf.source_fid, &src_h);
+
+	ZERO_STRUCT(ioctl);
+	ioctl.smb2.level = RAW_IOCTL_SMB2;
+	ioctl.smb2.in.file.handle = dest_h;
+	ioctl.smb2.in.function = FSCTL_DUP_EXTENTS_TO_FILE;
+	ioctl.smb2.in.flags = SMB2_IOCTL_FLAG_IS_FSCTL;
+
+	ndr_ret = ndr_push_struct_blob(&ioctl.smb2.in.out, mem_ctx,
+				       &dup_ext_buf,
+		       (ndr_push_flags_fn_t)ndr_push_fsctl_dup_extents_to_file);
+	if (!NDR_ERR_CODE_IS_SUCCESS(ndr_ret)) {
+		return ndr_map_error2ntstatus(ndr_ret);
+	}
+
+	return smb2_ioctl(tree, mem_ctx, &ioctl.smb2);
+}
+
+static bool test_dup_extents_create_dest(struct torture_context *tctx,
+					 struct smb2_tree *tree,
+					 TALLOC_CTX *mem_ctx,
+					 uint64_t size,
+					 struct smb2_handle *dest_h)
+{
+	union smb_setfileinfo sinfo;
+	NTSTATUS status;
+	bool ok;
+
+	ok = test_setup_create_fill(tctx, tree, mem_ctx, FNAME2, dest_h, 0,
+				    SEC_RIGHTS_FILE_ALL,
+				    FILE_ATTRIBUTE_NORMAL);
+	torture_assert(tctx, ok, "dest file create");
+
+	ZERO_STRUCT(sinfo);
+	sinfo.end_of_file_info.level = RAW_SFILEINFO_END_OF_FILE_INFORMATION;
+	sinfo.end_of_file_info.in.file.handle = *dest_h;
+	sinfo.end_of_file_info.in.size = size;
+	status = smb2_setinfo_file(tree, &sinfo);
+	torture_assert_ntstatus_ok(tctx, status, "smb2_setinfo_file");
+	return true;
+}
+
+/* torture:share2 is another share of the same file system */
+static bool test_ioctl_dup_extents_across_shares(struct torture_context *tctx,
+						 struct smb2_tree *tree)
+{
+	const char *share2 = torture_setting_string(tctx, "share2", NULL);
+	TALLOC_CTX *tmp_ctx = talloc_new(tctx);
+	struct smb2_tree *tree2 = NULL;
+	struct smb2_handle src_h = {{0}};
+	struct smb2_handle dest_h = {{0}};
+	NTSTATUS status;
+	bool supported = false;
+	bool ok;
+
+	if (share2 != NULL) {
+		ok = torture_smb2_tree_connect_share(tctx, tree->session,
+						     tctx, share2, &tree2);
+	} else {
+		ok = torture_smb2_tree_connect(tctx, tree->session,
+					       tctx, &tree2);
+	}
+	torture_assert_goto(tctx, ok, ok, done, "second tree connect\n");
+
+	ok = test_setup_create_fill(tctx, tree, tmp_ctx, FNAME, &src_h,
+				    4096, SEC_RIGHTS_FILE_ALL,
+				    FILE_ATTRIBUTE_NORMAL);
+	torture_assert_goto(tctx, ok, ok, done, "src file create fill\n");
+
+	ok = test_dup_extents_create_dest(tctx, tree2, tmp_ctx, 4096, &dest_h);
+	torture_assert_goto(tctx, ok, ok, done, "dest file create\n");
+
+	status = test_ioctl_fs_supported(tctx, tree2, tmp_ctx, &dest_h,
+					 FILE_SUPPORTS_BLOCK_REFCOUNTING,
+					 &supported);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"SMB2_GETINFO_FS\n");
+	if (!supported) {
+		goto done;
+	}
+
+	status = test_dup_extents_req(tree2, tmp_ctx, src_h, 0, dest_h, 0,
+				      4096);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+				"FSCTL_DUP_EXTENTS_TO_FILE across shares\n");
+
+	ok = check_pattern(tctx, tree2, tmp_ctx, dest_h, 0, 4096, 0);
+	torture_assert_goto(tctx, ok, ok, done,
+			    "inconsistent dest file data\n");
+
+done:
+	if (!smb2_util_handle_empty(src_h)) {
+		smb2_util_close(tree, src_h);
+		smb2_util_unlink(tree, FNAME);
+	}
+	if (!smb2_util_handle_empty(dest_h)) {
+		smb2_util_close(tree2, dest_h);
+		smb2_util_unlink(tree2, FNAME2);
+	}
+	if (tree2 != NULL) {
+		smb2_tdis(tree2);
+	}
+	TALLOC_FREE(tmp_ctx);
+	if (ok && !supported) {
+		torture_skip(tctx, "block refcounting not supported\n");
+	}
+	return ok;
+}
+
+static bool test_ioctl_dup_extents_other_session(struct torture_context *tctx,
+						 struct smb2_tree *tree)
+{
+	TALLOC_CTX *tmp_ctx = talloc_new(tctx);
+	struct smb2_session *session2 = NULL;
+	struct smb2_tree *tree2 = NULL;
+	struct smb2_handle src_h = {{0}};
+	struct smb2_handle dest_h = {{0}};
+	NTSTATUS status;
+	bool supported = false;
+	bool ok;
+
+	ok = torture_smb2_session_setup(tctx, tree->session->transport, 0,
+					tmp_ctx, &session2);
+	torture_assert_goto(tctx, ok, ok, done, "second session setup\n");
+
+	ok = torture_smb2_tree_connect(tctx, session2, tmp_ctx, &tree2);
+	torture_assert_goto(tctx, ok, ok, done, "second tree connect\n");
+
+	ok = test_setup_create_fill(tctx, tree2, tmp_ctx, FNAME, &src_h,
+				    4096, SEC_RIGHTS_FILE_ALL,
+				    FILE_ATTRIBUTE_NORMAL);
+	torture_assert_goto(tctx, ok, ok, done, "src file create fill\n");
+
+	ok = test_dup_extents_create_dest(tctx, tree, tmp_ctx, 4096, &dest_h);
+	torture_assert_goto(tctx, ok, ok, done, "dest file create\n");
+
+	status = test_ioctl_fs_supported(tctx, tree, tmp_ctx, &dest_h,
+					 FILE_SUPPORTS_BLOCK_REFCOUNTING,
+					 &supported);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"SMB2_GETINFO_FS\n");
+	if (!supported) {
+		goto done;
+	}
+
+	status = test_dup_extents_req(tree, tmp_ctx, src_h, 0, dest_h, 0,
+				      4096);
+	torture_assert_ntstatus_equal_goto(tctx, status,
+				NT_STATUS_INVALID_HANDLE, ok, done,
+				"source handle of another session\n");
+
+done:
+	if (!smb2_util_handle_empty(src_h)) {
+		smb2_util_close(tree2, src_h);
+		smb2_util_unlink(tree2, FNAME);
+	}
+	if (!smb2_util_handle_empty(dest_h)) {
+		smb2_util_close(tree, dest_h);
+		smb2_util_unlink(tree, FNAME2);
+	}
+	if (tree2 != NULL) {
+		smb2_tdis(tree2);
+	}
+	TALLOC_FREE(tmp_ctx);
+	if (ok && !supported) {
+		torture_skip(tctx, "block refcounting not supported\n");
+	}
+	return ok;
+}
+
+static bool test_dup_extents_cluster_size(struct torture_context *tctx,
+					  struct smb2_tree *tree,
+					  uint64_t *cluster)
+{
+	struct smb2_handle h;
+	union smb_fsinfo info;
+	NTSTATUS status;
+	bool supported = false;
+
+	*cluster = 0;
+
+	status = smb2_util_roothandle(tree, &h);
+	torture_assert_ntstatus_ok(tctx, status, "open the share root");
+
+	status = test_ioctl_fs_supported(tctx, tree, tctx, &h,
+					 FILE_SUPPORTS_BLOCK_REFCOUNTING,
+					 &supported);
+	torture_assert_ntstatus_ok(tctx, status, "SMB2_GETINFO_FS");
+	if (supported) {
+		ZERO_STRUCT(info);
+		info.generic.level = RAW_QFS_SIZE_INFORMATION;
+		info.generic.handle = h;
+		status = smb2_getinfo_fs(tree, tctx, &info);
+		torture_assert_ntstatus_ok(tctx, status,
+					   "FileFsSizeInformation");
+		*cluster = (uint64_t)info.size_info.out.sectors_per_unit *
+			   info.size_info.out.bytes_per_sector;
+		torture_comment(tctx, "cluster size %" PRIu64 "\n", *cluster);
+	}
+
+	smb2_util_close(tree, h);
+	return true;
+}
+
+static bool test_ioctl_dup_extents_partial_cluster(struct torture_context *tctx,
+						   struct smb2_tree *tree)
+{
+	TALLOC_CTX *tmp_ctx = talloc_new(tctx);
+	struct smb2_handle src_h = {{0}};
+	struct smb2_handle dest_h = {{0}};
+	union smb_fileinfo io;
+	uint64_t cluster;
+	uint64_t base;
+	NTSTATUS status;
+	bool ok;
+	size_t i;
+
+	ok = test_dup_extents_cluster_size(tctx, tree, &cluster);
+	torture_assert(tctx, ok, "cluster size");
+	if (cluster == 0) {
+		torture_skip(tctx, "block refcounting not supported\n");
+	}
+
+	/* A clone starts at a block, which can be larger than a cluster */
+	base = MAX(cluster, 64 * 1024);
+
+	for (i = 0; i < 4; i++) {
+		const uint64_t sizes[] = {
+			8, cluster - 8, base + 8, 2 * base + 104
+		};
+		uint64_t size = sizes[i];
+		uint64_t len = (size / cluster + 1) * cluster;
+
+		torture_comment(tctx, "file size %" PRIu64 "\n", size);
+
+		ok = test_setup_create_fill(tctx, tree, tmp_ctx, FNAME, &src_h,
+					    size, SEC_RIGHTS_FILE_ALL,
+					    FILE_ATTRIBUTE_NORMAL);
+		torture_assert_goto(tctx, ok, ok, done, "src file\n");
+		ok = test_dup_extents_create_dest(tctx, tree, tmp_ctx, size,
+						  &dest_h);
+		torture_assert_goto(tctx, ok, ok, done, "dest file\n");
+
+		status = test_ioctl_sparse_req(tctx, tmp_ctx, tree, dest_h,
+					       true);
+		torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+						"FSCTL_SET_SPARSE\n");
+
+		status = test_dup_extents_req(tree, tmp_ctx, src_h, 0,
+					      dest_h, 0, len + cluster);
+		torture_assert_ntstatus_equal_goto(tctx, status,
+						   NT_STATUS_NOT_SUPPORTED,
+						   ok, done,
+						   "one cluster too long\n");
+		ok = check_zero(tctx, tree, tmp_ctx, dest_h, 0,
+				MIN(size, 65536));
+		torture_assert_goto(tctx, ok, ok, done,
+				    "refused clone changed dest\n");
+
+		if (size > 2 * base) {
+			uint64_t off = len - cluster;
+
+			status = test_dup_extents_req(tree, tmp_ctx, src_h,
+						      off, dest_h, off,
+						      cluster);
+			torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+							"last cluster\n");
+			ok = check_zero(tctx, tree, tmp_ctx, dest_h, 0, 65536);
+			torture_assert_goto(tctx, ok, ok, done,
+					    "data before the range\n");
+			ok = check_pattern(tctx, tree, tmp_ctx, dest_h, off,
+					   size - off, off);
+			torture_assert_goto(tctx, ok, ok, done,
+					    "data of the last cluster\n");
+		}
+
+		status = test_dup_extents_req(tree, tmp_ctx, src_h, 0,
+					      dest_h, 0, len);
+		torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+						"rounded up to a cluster\n");
+		ok = check_pattern(tctx, tree, tmp_ctx, dest_h, 0, size, 0);
+		torture_assert_goto(tctx, ok, ok, done, "dest file data\n");
+
+		status = test_dup_extents_req(tree, tmp_ctx, src_h, len,
+					      dest_h, 0, cluster);
+		torture_assert_ntstatus_equal_goto(tctx, status,
+						   NT_STATUS_NOT_SUPPORTED,
+						   ok, done,
+						   "starts after the source\n");
+
+		ZERO_STRUCT(io);
+		io.generic.level = RAW_FILEINFO_SMB2_ALL_INFORMATION;
+		io.generic.in.file.handle = dest_h;
+		status = smb2_getinfo_file(tree, tmp_ctx, &io);
+		torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+						"getinfo\n");
+		torture_assert_u64_equal_goto(tctx, io.all_info2.out.size,
+					      size, ok, done,
+					      "dest file size\n");
+
+		smb2_util_close(tree, src_h);
+		ZERO_STRUCT(src_h);
+		smb2_util_close(tree, dest_h);
+		ZERO_STRUCT(dest_h);
+	}
+
+done:
+	if (!smb2_util_handle_empty(src_h)) {
+		smb2_util_close(tree, src_h);
+	}
+	if (!smb2_util_handle_empty(dest_h)) {
+		smb2_util_close(tree, dest_h);
+	}
+	smb2_util_unlink(tree, FNAME);
+	smb2_util_unlink(tree, FNAME2);
+	TALLOC_FREE(tmp_ctx);
+	return ok;
+}
+
+/* ReFS zeros the rest of the last cluster, smbd refuses the request */
+static bool test_ioctl_dup_extents_partial_cluster_long_dest(
+	struct torture_context *tctx,
+	struct smb2_tree *tree)
+{
+	const uint64_t old = (uint64_t)1 << 32;
+	TALLOC_CTX *tmp_ctx = talloc_new(tctx);
+	struct smb2_handle src_h = {{0}};
+	struct smb2_handle dest_h = {{0}};
+	uint64_t cluster;
+	uint64_t base;
+	NTSTATUS status;
+	bool ok;
+
+	ok = test_dup_extents_cluster_size(tctx, tree, &cluster);
+	torture_assert(tctx, ok, "cluster size");
+	if (cluster == 0) {
+		torture_skip(tctx, "block refcounting not supported\n");
+	}
+	base = MAX(cluster, 64 * 1024);
+
+	ok = test_setup_create_fill(tctx, tree, tmp_ctx, FNAME, &src_h,
+				    base + 8, SEC_RIGHTS_FILE_ALL,
+				    FILE_ATTRIBUTE_NORMAL);
+	torture_assert_goto(tctx, ok, ok, done, "src file\n");
+	ok = test_dup_extents_create_dest(tctx, tree, tmp_ctx, 0, &dest_h);
+	torture_assert_goto(tctx, ok, ok, done, "dest file\n");
+	ok = write_pattern(tctx, tree, tmp_ctx, dest_h, 0, base + 2 * cluster,
+			   old);
+	torture_assert_goto(tctx, ok, ok, done, "old data\n");
+
+	status = test_dup_extents_req(tree, tmp_ctx, src_h, 0, dest_h, 0,
+				      base + cluster);
+	if (NT_STATUS_IS_OK(status)) {
+		ok = check_pattern(tctx, tree, tmp_ctx, dest_h, 0, base + 8,
+				   0);
+		torture_assert_goto(tctx, ok, ok, done, "cloned data\n");
+		ok = check_zero(tctx, tree, tmp_ctx, dest_h, base + 8,
+				cluster - 8);
+		torture_assert_goto(tctx, ok, ok, done,
+				    "rest of the last cluster\n");
+	} else {
+		torture_assert_ntstatus_equal_goto(tctx, status,
+						   NT_STATUS_NOT_SUPPORTED,
+						   ok, done,
+						   "ends inside a cluster of "
+						   "the destination\n");
+		ok = check_pattern(tctx, tree, tmp_ctx, dest_h, 0,
+				   base + cluster, old);
+		torture_assert_goto(tctx, ok, ok, done,
+				    "refused clone changed dest\n");
+	}
+	ok = check_pattern(tctx, tree, tmp_ctx, dest_h, base + cluster,
+			   cluster, old + base + cluster);
+	torture_assert_goto(tctx, ok, ok, done, "data after the range\n");
+
+done:
+	if (!smb2_util_handle_empty(src_h)) {
+		smb2_util_close(tree, src_h);
+	}
+	if (!smb2_util_handle_empty(dest_h)) {
+		smb2_util_close(tree, dest_h);
+	}
+	smb2_util_unlink(tree, FNAME);
+	smb2_util_unlink(tree, FNAME2);
+	TALLOC_FREE(tmp_ctx);
+	return ok;
+}
+
+static bool test_ioctl_copy_read_lease(struct torture_context *tctx,
+				       struct smb2_tree *tree,
+				       struct smb2_tree *tree2,
+				       bool clone)
+{
+	const uint64_t key = 0x5EA5E1;
+	TALLOC_CTX *tmp_ctx = talloc_new(tctx);
+	struct smb2_handle src_h = {{0}};
+	struct smb2_handle dest_h = {{0}};
+	struct smb2_handle lease_h = {{0}};
+	const struct smb2_lease_break *lb = &lease_break_info.lease_break;
+	struct srv_copychunk_copy cc_copy;
+	union smb_ioctl ioctl;
+	struct smb2_create io;
+	struct smb2_lease ls;
+	enum ndr_err_code ndr_ret;
+	NTSTATUS status;
+	bool supported = false;
+	bool ok;
+
+	ok = test_setup_copy_chunk(tctx, tree, tree, tmp_ctx, 1,
+				   FNAME, &src_h, 4096, SEC_RIGHTS_FILE_ALL,
+				   FNAME2, &dest_h, 4096, SEC_RIGHTS_FILE_ALL,
+				   &cc_copy, &ioctl);
+	torture_assert_goto(tctx, ok, ok, done, "source and destination\n");
+
+	if (smb2cli_conn_server_capabilities(tree2->session->transport->conn) &
+	    SMB2_CAP_LEASING)
+	{
+		supported = true;
+	}
+	if (supported && clone) {
+		status = test_ioctl_fs_supported(tctx, tree, tmp_ctx, &dest_h,
+						 FILE_SUPPORTS_BLOCK_REFCOUNTING,
+						 &supported);
+		torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+						"SMB2_GETINFO_FS\n");
+	}
+	if (!supported) {
+		goto done;
+	}
+
+	torture_reset_lease_break_info(tctx, &lease_break_info);
+	tree2->session->transport->lease.handler = torture_lease_handler;
+	tree2->session->transport->lease.private_data = tree2;
+
+	smb2_lease_create(&io, &ls, false, FNAME2, key, SMB2_LEASE_READ);
+	status = smb2_create(tree2, tmp_ctx, &io);
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done,
+					"open of the second client\n");
+	lease_h = io.out.file.handle;
+	torture_assert_u32_equal_goto(tctx, io.out.lease_response.lease_state,
+				      SMB2_LEASE_READ, ok, done,
+				      "lease of the second client\n");
+
+	if (clone) {
+		status = test_dup_extents_req(tree, tmp_ctx, src_h, 0,
+					      dest_h, 0, 4096);
+	} else {
+		cc_copy.chunks[0].length = 4096;
+		ndr_ret = ndr_push_struct_blob(&ioctl.smb2.in.out, tmp_ctx,
+					       &cc_copy,
+			(ndr_push_flags_fn_t)ndr_push_srv_copychunk_copy);
+		ok = NDR_ERR_CODE_IS_SUCCESS(ndr_ret);
+		torture_assert_goto(tctx, ok, ok, done,
+				    "ndr_push_srv_copychunk_copy\n");
+		status = smb2_ioctl(tree, tmp_ctx, &ioctl.smb2);
+	}
+	torture_assert_ntstatus_ok_goto(tctx, status, ok, done, "copy\n");
+
+	torture_wait_for_lease_break(tctx);
+	torture_assert_int_equal_goto(tctx, lease_break_info.count, 1, ok, done,
+				      "lease breaks\n");
+	torture_assert_u64_equal_goto(tctx,
+				      lb->current_lease.lease_key.data[0],
+				      key, ok, done, "lease key\n");
+	torture_assert_u32_equal_goto(tctx, lb->new_lease_state,
+				      SMB2_LEASE_NONE, ok, done,
+				      "lease state after the break\n");
+
+done:
+	tree2->session->transport->lease.handler = NULL;
+	if (!smb2_util_handle_empty(lease_h)) {
+		smb2_util_close(tree2, lease_h);
+	}
+	if (!smb2_util_handle_empty(src_h)) {
+		smb2_util_close(tree, src_h);
+	}
+	if (!smb2_util_handle_empty(dest_h)) {
+		smb2_util_close(tree, dest_h);
+	}
+	smb2_util_unlink(tree, FNAME);
+	smb2_util_unlink(tree, FNAME2);
+	TALLOC_FREE(tmp_ctx);
+	if (ok && !supported) {
+		torture_skip(tctx, "leases or block refcounting "
+			     "not supported\n");
+	}
+	return ok;
+}
+
+static bool test_ioctl_dup_extents_read_lease(struct torture_context *tctx,
+					      struct smb2_tree *tree,
+					      struct smb2_tree *tree2)
+{
+	return test_ioctl_copy_read_lease(tctx, tree, tree2, true);
+}
+
+static bool test_ioctl_copy_chunk_read_lease(struct torture_context *tctx,
+					     struct smb2_tree *tree,
+					     struct smb2_tree *tree2)
+{
+	return test_ioctl_copy_read_lease(tctx, tree, tree2, false);
+}
+
 /*
    basic regression test for BUG 14607
    https://bugzilla.samba.org/show_bug.cgi?id=14607
@@ -7745,6 +8266,19 @@ struct torture_suite *torture_smb2_ioctl_init(TALLOC_CTX *ctx)
 				     test_ioctl_dup_extents_src_lck);
 	torture_suite_add_1smb2_test(suite, "dup_extents_dest_lock",
 				     test_ioctl_dup_extents_dest_lck);
+	torture_suite_add_1smb2_test(suite, "dup_extents_across_shares",
+				     test_ioctl_dup_extents_across_shares);
+	torture_suite_add_1smb2_test(suite, "dup_extents_other_session",
+				     test_ioctl_dup_extents_other_session);
+	torture_suite_add_1smb2_test(suite, "dup_extents_partial_cluster",
+				     test_ioctl_dup_extents_partial_cluster);
+	torture_suite_add_1smb2_test(suite,
+			"dup_extents_partial_cluster_long_dest",
+			test_ioctl_dup_extents_partial_cluster_long_dest);
+	torture_suite_add_2smb2_test(suite, "dup_extents_read_lease",
+				     test_ioctl_dup_extents_read_lease);
+	torture_suite_add_2smb2_test(suite, "copy_chunk_read_lease",
+				     test_ioctl_copy_chunk_read_lease);
 	torture_suite_add_1smb2_test(suite, "bug14607",
 				     test_ioctl_bug14607);
 	torture_suite_add_1smb2_test(suite, "bug14769",
