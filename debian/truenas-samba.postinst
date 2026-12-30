@@ -34,7 +34,7 @@ mask_services() {
     fi
 }
 
-# from CTDB postinst
+# Register the winbind PAM profile. prerm removes it.
 pam-auth-update --package
 
 # We generate several files during the postinst, and we don't want

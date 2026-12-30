@@ -1,5 +1,4 @@
 #!/usr/bin/dh-exec --with-scripts=filter-arch
-[linux-any] lib/systemd/system/ctdb.service
 [linux-any] lib/systemd/system/samba-bgqd.service
 [linux-any] lib/systemd/system/smbd.service
 [linux-any] lib/systemd/system/truenas-smbhad.service
@@ -8,12 +7,10 @@ usr/bin/mdsearch
 usr/bin/oLschema2ldif
 usr/bin/regtree
 usr/bin/rpcclient
-usr/bin/onnode
 usr/bin/ldbmodify
 usr/bin/smbcquotas
 usr/bin/smbget
 usr/bin/regshell
-usr/bin/ctdb
 usr/bin/dumpmscat
 usr/bin/gentest
 usr/bin/smbspool
@@ -33,14 +30,12 @@ usr/bin/smbclient
 usr/bin/regdiff
 usr/bin/testparm
 usr/bin/cifsdd
-usr/bin/ping_pong
 usr/bin/ntlm_auth
 usr/bin/dbwrap_tool
 usr/bin/wbinfo
 usr/bin/sharesec
 usr/bin/smbcacls
 usr/bin/regpatch
-usr/bin/ctdb_diagnostics
 usr/bin/masktest
 usr/bin/ldbrename
 usr/bin/locktest
@@ -53,23 +48,14 @@ usr/bin/smbcontrol
 usr/bin/samba-log-parser
 usr/bin/samba-regedit
 usr/bin/ldbedit
-usr/bin/ltdbtool
 usr/bin/pdbedit
 usr/bin/nmblookup
 usr/bin/wspsearch
 usr/sbin/smbd
 usr/sbin/truenas_smbhad
-usr/sbin/ctdbd
 usr/sbin/winbindd
-usr/sbin/eventlogadm
 usr/sbin/samba-gpupdate
 usr/share/man/*
-ctdb/config/ctdb.conf etc/ctdb
-ctdb/config/ctdb.tunables etc/ctdb
-ctdb/config/script.options etc/ctdb
-etc/ctdb
-usr/lib/*/ctdb/*
-usr/share/ctdb/events/legacy/*.script
 lib/*/libnss_winbind.so.2
 lib/*/libnss_wins.so.2
 lib/*/security/pam_winbind.so
@@ -91,7 +77,6 @@ usr/lib/*/libsamba-util.so
 usr/share/man/man7/libsmbclient.7
 etc/samba/
 usr/share/samba/smb.conf*
-usr/share/samba/mdssvc/*
 usr/lib/*/samba/vfs/*.so
 usr/lib/*/libdcerpc-samr.so
 usr/lib/*/libdcerpc-samr.so.*
@@ -127,7 +112,6 @@ usr/lib/*/libtevent-util.*
 usr/lib/*/libpytalloc-util.*
 usr/lib/*/samba/*
 usr/lib/*/samba/ldb
-usr/share/ctdb/scripts/*
 usr/share/man/man1/gentest.1
 usr/share/man/man1/locktest.1
 usr/share/man/man1/masktest.1
@@ -135,7 +119,6 @@ usr/share/man/man1/ndrdump.1
 usr/share/man/man1/smbtorture.1
 usr/lib/*/samba/idmap
 usr/lib/*/samba/krb5/winbind_krb5_locator.so
-usr/lib/*/samba/nss_info/hash.so
 usr/lib/*/samba/nss_info/rfc2307.so
 usr/lib/*/samba/nss_info/sfu.so
 usr/lib/*/samba/nss_info/sfu20.so
