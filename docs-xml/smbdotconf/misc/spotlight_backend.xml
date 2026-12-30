@@ -21,7 +21,7 @@
 
 	<listitem><para><constant>elasticsearch</constant> -
 	a backend that uses JSON and REST over HTTP(s) to query an
-	Elasticsearch server.
+	Elasticsearch server. TrueNAS builds do not include this backend.
 	</para></listitem>
 
 	<listitem><para><constant>truesearch</constant> -

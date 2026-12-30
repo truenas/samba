@@ -1,11 +1,6 @@
 usr/bin
 usr/sbin
 var/spool/samba
-var/log/ctdb
-var/lib/ctdb
-var/lib/ctdb/persistent
-var/lib/ctdb/state
-var/lib/ctdb/volatile
 #XXX: samba-common-bin.dirs
 etc/samba/tls
 var/cache/samba

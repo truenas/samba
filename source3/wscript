@@ -1835,6 +1835,14 @@ int main(void) {
         and conf.env['FLEX']
         and conf.CONFIG_GET('HAVE_UTF8_NORMALISATION')
     )
+    # TrueNAS: do not build the elasticsearch backend. TrueNAS uses the
+    # truesearch backend, and the changes to mdssvc are only tested with
+    # it. This leaves HAVE_SPOTLIGHT_BACKEND_ES and spotlight_backend_es
+    # unset: rpcd_mdssvc has no elasticsearch backend, and
+    # elasticsearch_mappings.json, test_mdsparser_es and spotlight2es are
+    # not built or installed. A share with "spotlight backend =
+    # elasticsearch" fails to open in mdssvc, as one with "tracker" does.
+    with_spotlight_es_backend = False
 
     conf.env.with_wsp = False
     if conf.CONFIG_GET('ENABLE_SELFTEST'):
