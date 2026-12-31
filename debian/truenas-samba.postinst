@@ -63,7 +63,6 @@ if [ "$SERVER_ROLE" = "active directory domain controller" ]; then
     mask_services "Samba is being run as an AD Domain Controller" smbd.service
 fi
 
-mask_services "Masking samba-bgqd service" samba-bgqd.service
 #DEBHELPER#
 
 exit 0

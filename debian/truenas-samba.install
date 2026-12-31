@@ -1,5 +1,4 @@
 #!/usr/bin/dh-exec --with-scripts=filter-arch
-[linux-any] lib/systemd/system/samba-bgqd.service
 [linux-any] lib/systemd/system/smbd.service
 [linux-any] lib/systemd/system/truenas-smbhad.service
 [linux-any] lib/systemd/system/winbind.service

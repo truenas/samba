@@ -68,16 +68,19 @@ rpc_helpers = \
 		rpcd_classic \
 		rpcd_epmapper \
 		rpcd_lsad \
-		rpcd_mdssvc \
-		rpcd_spoolss
+		rpcd_mdssvc
 
 # The RPC helpers that are built but not shipped.
 #
 # rpcd_fsrvp: TrueNAS does not serve FSRVP.
 #
+# rpcd_spoolss: the print service, which cannot work without rpcd_winreg.
+# Middleware turns it off with "disable spoolss", but auxiliary parameters
+# can turn it on again.
+#
 # rpcd_winreg: the remote registry service. Nothing on TrueNAS needs it.
-# Its users inside Samba are the print service, which middleware turns
-# off, and svcctl, ntsvcs and eventlog, which rpcd_classic no longer
+# Its users inside Samba are the print service, which is not shipped,
+# and svcctl, ntsvcs and eventlog, which rpcd_classic no longer
 # serves. rpcd_classic does not start without the registry service while
 # it serves svcctl or eventlog. So ship rpcd_winreg again before any of
 # the four comes back. The Windows Computer Management console reads three
@@ -85,6 +88,7 @@ rpc_helpers = \
 # and manages the shares (tested with Windows Server 2022).
 rpc_helpers_removed = \
 		rpcd_fsrvp \
+		rpcd_spoolss \
 		rpcd_winreg
 
 comma := ,
@@ -211,6 +215,9 @@ override_dh_auto_install:
 	# rpcd_classic no longer serves.
 	rm $(DESTDIR)/usr/sbin/eventlogadm
 	rm -f $(DESTDIR)/usr/share/man/man8/eventlogadm.8
+	# samba-bgqd is the print queue daemon, which only rpcd_spoolss starts.
+	rm $(DESTDIR)/usr/lib/$(DEB_HOST_MULTIARCH)/samba/samba-bgqd
+	rm -f $(DESTDIR)/usr/share/man/man8/samba-bgqd.8
 	# pam stuff
 	mkdir -p $(DESTDIR)/usr/share/pam-configs
 	mkdir -p $(DESTDIR)/var/db/system/samba4/private
