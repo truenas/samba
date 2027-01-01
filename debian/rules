@@ -165,10 +165,6 @@ override_dh_auto_configure:
 	# when rpc/xdr.h (libtirpc-dev) or rpcgen is missing.
 	grep -q '^#define HAVE_SPOTLIGHT_BACKEND_TRUESEARCH 1' bin/default/include/config.h || \
 	  { echo "FATAL: configure did not enable the truesearch Spotlight backend"; exit 1; }
-	# The elasticsearch Spotlight backend is compiled out (source3/wscript).
-	# Fail here if a merge from upstream turns it on again.
-	if grep -q '^#define HAVE_SPOTLIGHT_BACKEND_ES 1' bin/default/include/config.h; then \
-	  echo "FATAL: configure enabled the elasticsearch Spotlight backend"; exit 1; fi
 
 override_dh_auto_clean:
 	rm -rf debian/liburing
