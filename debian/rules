@@ -33,6 +33,64 @@ ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 WAF += -j $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 endif
 
+# The loadable modules that the package ships: the VFS modules that
+# middleware can put in "vfs objects" (TrueNASVfsObjects) and the idmap
+# backends that its API offers. !DEFAULT and !FORCED drop the module lists
+# of source3/wscript, so a module that upstream adds is not shipped until
+# it is named here. The static modules are not affected.
+#
+# vfs_zfs_fsrvp has no caller, because rpcd_fsrvp is not shipped. It stays
+# until middleware no longer puts it in "vfs objects": a share that names a
+# module that is not there refuses every connection.
+shared_modules = \
+		!DEFAULT \
+		!FORCED \
+		idmap_ad \
+		idmap_ldap \
+		idmap_rfc2307 \
+		idmap_rid \
+		vfs_catia \
+		vfs_fruit \
+		vfs_io_uring \
+		vfs_ixnas \
+		vfs_shadow_copy_zfs \
+		vfs_tmprotect \
+		vfs_truenas_audit \
+		vfs_truenas_recycle \
+		vfs_truenas_streams_xattr \
+		vfs_worm \
+		vfs_zfs_core \
+		vfs_zfs_fsrvp
+
+# The RPC helpers that the package ships. samba-dcerpcd serves every rpcd_*
+# file in its directory, so a helper is served as soon as it is shipped.
+rpc_helpers = \
+		rpcd_classic \
+		rpcd_epmapper \
+		rpcd_lsad \
+		rpcd_mdssvc \
+		rpcd_spoolss
+
+# The RPC helpers that are built but not shipped.
+#
+# rpcd_fsrvp: TrueNAS does not serve FSRVP.
+#
+# rpcd_winreg: the remote registry service. Nothing on TrueNAS needs it.
+# Its users inside Samba are the print service, which middleware turns
+# off, and svcctl, ntsvcs and eventlog, which rpcd_classic no longer
+# serves. rpcd_classic does not start without the registry service while
+# it serves svcctl or eventlog. So ship rpcd_winreg again before any of
+# the four comes back. The Windows Computer Management console reads three
+# registry keys when it connects to a NAS. Without them it still connects
+# and manages the shares (tested with Windows Server 2022).
+rpc_helpers_removed = \
+		rpcd_fsrvp \
+		rpcd_winreg
+
+comma := ,
+empty :=
+space := $(empty) $(empty)
+
 conf_args = \
 		--prefix=/usr \
 		--enable-fhs \
@@ -51,7 +109,7 @@ conf_args = \
 		--with-winbind \
 		--without-ad-dc \
 		--with-quotas \
-		--with-shared-modules=idmap_rid,idmap_ad,idmap_ldap,auth_samba4,vfs_nfs4acl_xattr,!vfs_snapper \
+		--with-shared-modules='$(subst $(space),$(comma),$(strip $(shared_modules)))' \
 		--with-automount \
 		--with-ldap \
 		--with-ads \
@@ -67,9 +125,7 @@ conf_args = \
 		--disable-rpath \
 		--disable-rpath-install \
 		--minimum-library-version="$(shell ./debian/autodeps.py --minimum-library-version)" \
-		--with-cluster-support \
-		--with-socketpath=/run/ctdb/ctdbd.socket \
-		--with-logdir=/var/log/ctdb \
+		--without-cluster-support \
 		--with-system-mitkrb5 \
 		--disable-cups \
 		--disable-iprint \
@@ -99,10 +155,10 @@ override_dh_auto_configure:
 	# smbd links the client library of truenas_smbhad
 	truenas_rust/build.sh
 	PKG_CONFIG_PATH="$(LIBURING_PKG_CONFIG_PATH):$(PKG_CONFIG_PATH)" ./configure $(conf_args)
-	# source3/wscript only adds vfs_io_uring to the default module set when
-	# configure found liburing, and a miss there is not fatal to configure --
-	# so without this check a staging/pkg-config slip would quietly ship a
-	# package with no io_uring module at all.
+	# vfs_io_uring is in shared_modules and needs the staged liburing.
+	# configure does not fail when it cannot find liburing: the build then
+	# stops with "dependency target uring not declared". Fail here with a
+	# message that names the cause.
 	grep -q '^#define HAVE_LIBURING 1' bin/default/include/config.h || \
 	  { echo "FATAL: configure did not pick up the staged liburing"; exit 1; }
 	# The same for the truesearch Spotlight backend. configure only warns
@@ -126,6 +182,31 @@ override_dh_auto_install:
 	DESTDIR="$(DESTDIR)" $(WAF) install
 	# get list of files in build log
 	find ${DESTDIR}
+	# The installed VFS and idmap modules must be exactly the ones named in
+	# shared_modules. configure accepts a name it does not know and builds
+	# nothing for it, so a misspelt module would otherwise just be missing
+	# from the package.
+	want=$$(printf '%s\n' $(filter-out !%,$(shared_modules)) | LC_ALL=C sort); \
+	have=$$(cd $(DESTDIR)/usr/lib/$(DEB_HOST_MULTIARCH)/samba && \
+	  ls vfs/*.so idmap/*.so | sed -e 's|/|_|' -e 's|\.so$$||' | LC_ALL=C sort); \
+	[ "$$want" = "$$have" ] || { \
+	  echo "FATAL: the installed modules are not the ones in shared_modules:"; \
+	  echo "$$have"; exit 1; }
+	# Remove the RPC helpers that are not shipped. rm fails if one of them is
+	# not there, so a helper that upstream renames is noticed. The helpers
+	# that are left must then be exactly the ones in rpc_helpers: a helper
+	# that upstream adds fails the build until it is in one of the two lists.
+	cd $(DESTDIR)/usr/lib/$(DEB_HOST_MULTIARCH)/samba && rm $(strip $(rpc_helpers_removed))
+	want=$$(printf '%s\n' $(rpc_helpers) | LC_ALL=C sort); \
+	have=$$(cd $(DESTDIR)/usr/lib/$(DEB_HOST_MULTIARCH)/samba && \
+	  ls rpcd_* | LC_ALL=C sort); \
+	[ "$$want" = "$$have" ] || { \
+	  echo "FATAL: the installed RPC helpers are not the ones in rpc_helpers:"; \
+	  echo "$$have"; exit 1; }
+	# eventlogadm writes the logs of the eventlog RPC service, which
+	# rpcd_classic no longer serves.
+	rm $(DESTDIR)/usr/sbin/eventlogadm
+	rm -f $(DESTDIR)/usr/share/man/man8/eventlogadm.8
 	# pam stuff
 	mkdir -p $(DESTDIR)/usr/share/pam-configs
 	mkdir -p $(DESTDIR)/var/db/system/samba4/private
@@ -157,11 +238,6 @@ ifeq ($(DEB_HOST_ARCH_OS), linux)
 	truenas_rust/build.sh $(DESTDIR)
 endif
 
-override_dh_installdocs-arch:
-	cp ctdb/config/events/README ctdb/README.eventscripts
-	cp ctdb/config/notification.README ctdb/README.notification
-	dh_installdocs
-
 override_dh_installchangelogs:
 	dh_installchangelogs
 
@@ -169,8 +245,6 @@ override_dh_installinit:
 ifneq (,$(filter samba, $(shell dh_listpackages)))
 	dh_installinit -ptruenas-samba --name smbd
 	dh_installinit -ptruenas-samba --name winbindd
-	mkdir -p $(CURDIR)/debian/ctdb/etc/init.d
-	install -m755 ctdb/config/ctdb.init $(CURDIR)/debian/ctdb/etc/init.d/ctdb
 	# Install dh scripts
 endif
 

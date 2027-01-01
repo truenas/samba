@@ -19,18 +19,8 @@
 #include "rpc_worker.h"
 #include "librpc/gen_ndr/ndr_srvsvc.h"
 #include "librpc/gen_ndr/ndr_srvsvc_scompat.h"
-#include "librpc/gen_ndr/ndr_dfs.h"
-#include "librpc/gen_ndr/ndr_dfs_scompat.h"
 #include "librpc/gen_ndr/ndr_wkssvc.h"
 #include "librpc/gen_ndr/ndr_wkssvc_scompat.h"
-#include "librpc/gen_ndr/ndr_svcctl.h"
-#include "librpc/gen_ndr/ndr_svcctl_scompat.h"
-#include "librpc/gen_ndr/ndr_ntsvcs.h"
-#include "librpc/gen_ndr/ndr_ntsvcs_scompat.h"
-#include "librpc/gen_ndr/ndr_eventlog.h"
-#include "librpc/gen_ndr/ndr_eventlog_scompat.h"
-#include "librpc/gen_ndr/ndr_initshutdown.h"
-#include "librpc/gen_ndr/ndr_initshutdown_scompat.h"
 #include "source3/include/secrets.h"
 #include "locking/share_mode_lock.h"
 #include "source3/smbd/proto.h"
@@ -39,13 +29,17 @@ static size_t classic_interfaces(
 	const struct ndr_interface_table ***pifaces,
 	void *private_data)
 {
+	/*
+	 * TrueNAS: this helper serves only srvsvc and wkssvc. Upstream also
+	 * serves netdfs, initshutdown, svcctl, ntsvcs and eventlog from it.
+	 * TrueNAS does not use those. svcctl and eventlog open the registry
+	 * service (rpcd_winreg) when this helper starts, and the helper
+	 * exits if that fails. TrueNAS does not ship rpcd_winreg, so do not
+	 * put them back without it. Keep this table and ep_servers[] in
+	 * classic_servers() the same.
+	 */
 	static const struct ndr_interface_table *ifaces[] = {
 		&ndr_table_srvsvc,
-		&ndr_table_netdfs,
-		&ndr_table_initshutdown,
-		&ndr_table_svcctl,
-		&ndr_table_ntsvcs,
-		&ndr_table_eventlog,
 		&ndr_table_wkssvc,
 	};
 	size_t num_ifaces = ARRAY_SIZE(ifaces);
@@ -61,18 +55,13 @@ static NTSTATUS classic_servers(
 	size_t *_num_ep_servers,
 	void *private_data)
 {
-	static const struct dcesrv_endpoint_server *ep_servers[7] = { NULL };
+	static const struct dcesrv_endpoint_server *ep_servers[2] = { NULL };
 	size_t num_servers = ARRAY_SIZE(ep_servers);
 	NTSTATUS status;
 	bool ok;
 
 	ep_servers[0] = srvsvc_get_ep_server();
-	ep_servers[1] = netdfs_get_ep_server();
-	ep_servers[2] = initshutdown_get_ep_server();
-	ep_servers[3] = svcctl_get_ep_server();
-	ep_servers[4] = ntsvcs_get_ep_server();
-	ep_servers[5] = eventlog_get_ep_server();
-	ep_servers[6] = wkssvc_get_ep_server();
+	ep_servers[1] = wkssvc_get_ep_server();
 
 	ok = secrets_init();
 	if (!ok) {
